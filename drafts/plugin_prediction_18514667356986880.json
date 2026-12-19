@@ -1,0 +1,9 @@
+[
+ {
+  "type": "prediction",
+  "createTime": "1797686366096",
+  "metaData": "{\"cardSubType\":\"event_multi\",\"currencyMode\":\"points\",\"dataMode\":\"REALTIME\",\"deepLink\":\"okx://exchange/miniapp?appid=okluapredictions&pageurl=/detail&eventId=18514667356986880&pageanim=push\",\"enTitle\":\"What price will Bitcoin hit by December 20?\",\"eventInfo\":{\"badgeIcon\":null,\"badgeName\":null,\"cardStatus\":\"active\",\"category\":\"Finance\",\"eventId\":\"18514667356986880\",\"eventTitle\":\"截至 12 月 20 日，比特币会触及哪些价格？\",\"heroImage\":\"https://static.coinall.ltd/cdn/oksupport/common/BTC.7deb818667d4b1.png\",\"hiddenMarketCount\":1,\"marketCount\":4,\"markets\":[{\"cardStatus\":\"active\",\"colorDark\":null,\"colorLight\":null,\"marketIcon\":null,\"marketId\":\"113083\",\"marketTitle\":\"↑ $50,000\",\"probability\":1700,\"resolveResult\":null,\"resolvedOutcome\":null,\"shortQuestion\":\"↑ $50,000\",\"themeColor\":null,\"yesOutcomeName\":\"Yes\"},{\"cardStatus\":\"active\",\"colorDark\":null,\"colorLight\":null,\"marketIcon\":null,\"marketId\":\"113084\",\"marketTitle\":\"↑ $52,500\",\"probability\":500,\"resolveResult\":null,\"resolvedOutcome\":null,\"shortQuestion\":\"↑ $52,500\",\"themeColor\":null,\"yesOutcomeName\":\"Yes\"},{\"cardStatus\":\"active\",\"colorDark\":null,\"colorLight\":null,\"marketIcon\":null,\"marketId\":\"113085\",\"marketTitle\":\"↑ $55,000\",\"probability\":300,\"resolveResult\":null,\"resolvedOutcome\":null,\"shortQuestion\":\"↑ $55,000\",\"themeColor\":null,\"yesOutcomeName\":\"Yes\"}],\"mutuallyExclusive\":false,\"totalVolume\":\"5181689.0152\",\"tradingEndTime\":\"1797829200000\"},\"pluginDateTime\":\"1797686366096\",\"schemaVersion\":\"2\"}",
+  "deepLink": "okx://exchange/miniapp?appid=okluapredictions&pageurl=/detail&eventId=18514667356986880&pageanim=push",
+  "minVersion": "6.190.0"
+ }
+]
