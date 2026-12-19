@@ -344,7 +344,7 @@ cookie `token` 与 `localStorage.token_expire_time` 均到 **2027-01-02 14:06 UT
 | 草稿列表 `GET /ugc/drafts` / 详情 / 删除 `POST /ugc/deleteDraft` | 正常；草稿列表已清空（0 条） |
 | 图片 `POST /image/presign` → `PUT presignUrl`（不带 Content-Type）→ 带图草稿 → 回读 `imageList` | 正常，`displayUrl` 有值 |
 | `tests/test_signing.py`、`tests/test_payload.py`、`tests/test_cli_helpers.py` | 全过（`python -m unittest discover -s tests -v`；数量以实际为准） |
-| 正式发布 | **已发 2 条短帖**：`95856047931264`（2026-12-19 18:37）、`95865417491872`（2026-12-19 21:09）；截至 12-19 22:45 快照 41,021/1/0 与 46,646/1/0；旧帖 `83711507090912`（2026-08-04，1,215 浏览）。详见 `_research/style/published.md` |
+| 正式发布 | **已发 3 条短帖**：`95856047931264`（2026-12-19 18:37）、`95865417491872`（2026-12-19 21:09）、`95874849761664`（2026-12-19 23:43，聊天贴 / #交易之声）；截至 12-19 22:45 快照前两条 41,021/1/0 与 46,646/1/0；旧帖 `83711507090912`（2026-08-04，1,215 浏览）。详见 `_research/style/published.md` |
 | 只读工具（2026-12-19 晚） | `orbit detail` 已修（顶层 likeCount/reviewState + tagList/imageList/pluginInfo）；新增 `orbit comments`（只读评论）、`orbit lint`（发布前检查）、`timeline --full/--json`；`post/article` 支持 `--publish-id` |
 
 **还没接 / 需要时再做**

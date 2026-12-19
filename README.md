@@ -13,7 +13,7 @@
 | 发帖接口 `POST /priapi/v5/content/ugc/publish` | ✅ 规格已还原 + 客户端写好 + 校验补齐（`python -m orbit post`） |
 | 长文接口 `POST /priapi/v5/content/article/publish` | ✅ 规格已还原 + 客户端写好 + 校验补齐（`python -m orbit article`） |
 | 草稿 / 图片上传 / 删除草稿 | ✅ **已实测**：短帖草稿、长文草稿（9 blocks）、图片 presign→PUT→带图草稿→回读、删除全部 `code 0`；测试草稿已清空 |
-| 已发布帖子 | ✅ 已发 2 条短帖：`95856047931264`（2026-12-19 18:37，41,021 浏览 / 1 赞 / 0 评）、`95865417491872`（2026-12-19 21:09，46,646 / 1 / 0）（截至 12-19 22:45 快照）；另有旧帖 `83711507090912`（2026-08-04，1,215 浏览，不参与本周）。详见 `_research/style/published.md` |
+| 已发布帖子 | ✅ 已发 3 条短帖：`95856047931264`（2026-12-19 18:37，41,021 浏览 / 1 赞 / 0 评）、`95865417491872`（2026-12-19 21:09，46,646 / 1 / 0）、`95874849761664`（2026-12-19 23:43，聊天贴 / #交易之声，发布后约 1 分钟 2,399 浏览，reviewState=2）；另有旧帖 `83711507090912`（2026-08-04，1,215 浏览，不参与本周）。详见 `_research/style/published.md` |
 | 工具（只读 + 值守写入） | ✅ `detail` 已修（likeCount / reviewState / tagList / imageList / pluginInfo）；`orbit comments`（只读评论）、`orbit lint`（发布前检查）、`timeline --full/--json`；`orbit delete` / `orbit comment` / `orbit comment-del` / `orbit scheduled` / `orbit unschedule`（写入需 `--yes`，字段来自前端 JS）；`post/article` 支持 `--publish-id`；发布尝试/结果写 `_research/style/publish_attempts.jsonl` |
 | 创作者激励（Orbiter）规则与入口 | 📄 见 `docs/research.md` §1 |
 
