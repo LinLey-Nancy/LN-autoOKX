@@ -200,7 +200,10 @@ def post_url(content_id: Any, share_url: Optional[str] = None) -> str:
 
 
 def brief_post(row: dict) -> dict:
-    """把接口里的一条 contentDataList 记录压成适合展示的 dict。"""
+    """把接口里的一条 contentDataList 记录压成适合展示的 dict。
+
+    透传审核状态、标签、图片、插件等字段（缺失时为 None），供 timeline --full / B5 发前回看使用。
+    """
     author = row.get("author") or {}
     content = row.get("content") or row.get("excerpt") or ""
     return {
@@ -213,6 +216,13 @@ def brief_post(row: dict) -> dict:
         "likeCount": row.get("likeCount"),
         "commentNum": row.get("commentNum"),
         "viewCount": row.get("viewCount"),
+        "quoteCount": row.get("quoteCount"),
+        "formatType": row.get("formatType"),
+        "reviewState": row.get("reviewState"),
+        "tagList": row.get("tagList"),
+        "imageList": row.get("imageList"),
+        "pluginInfo": row.get("pluginInfo"),
+        "topics": row.get("topics"),
         "shareUrl": row.get("shareUrl") or "",
         "url": post_url(row.get("contentId"), row.get("shareUrl")),
     }

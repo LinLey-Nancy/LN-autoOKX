@@ -83,11 +83,37 @@ def _fmt_time(ms: Any) -> str:
         return str(ms or "")
 
 
-def _print_post_row(i: int, p: dict) -> None:
+_REVIEW_STATE_TEXT = {1: "REVIEWING 审核中", 2: "APPROVED 通过", 3: "REJECTED 拒绝"}
+
+
+def _review_state_text(v: Any) -> str:
+    try:
+        return _REVIEW_STATE_TEXT.get(int(v), str(v))
+    except Exception:  # noqa: BLE001
+        return str(v)
+
+
+def _print_post_row(i: int, p: dict, *, full: bool = False) -> None:
     _out(f"[{i}] {p.get('title') or _clip(p.get('content'), 60)}")
+    extra = []
+    if p.get("reviewState") is not None:
+        extra.append(f"审核={_review_state_text(p.get('reviewState'))}")
+    tl = p.get("tagList")
+    if isinstance(tl, dict):
+        topics = tl.get("hashTagList") or []
+        if topics:
+            extra.append("话题=" + ",".join(str(t.get("tag") or "") for t in topics if isinstance(t, dict)))
+    imgs = p.get("imageList") or []
+    if imgs:
+        extra.append(f"图={len(imgs)}")
+    plugins = p.get("pluginInfo") or []
+    if plugins:
+        extra.append("卡=" + ",".join(str(x.get("type") or "") for x in plugins if isinstance(x, dict)))
+    suffix = (" " + " ".join(extra)) if extra else ""
     _out(f"    id={p.get('contentId')} 作者={p.get('author')} 时间={_fmt_time(p.get('publishTime'))} "
-         f"赞={p.get('likeCount')} 评={p.get('commentNum')} 阅={p.get('viewCount')}")
-    _out(f"    {_clip(p.get('content'), 140)}")
+         f"赞={p.get('likeCount')} 评={p.get('commentNum')} 阅={p.get('viewCount')}{suffix}")
+    body = p.get("content") or ""
+    _out(f"    {body if full else _clip(body, 140)}")
     if p.get("url"):
         _out(f"    {p['url']}")
     _out()
@@ -200,22 +226,58 @@ def cmd_search(args: argparse.Namespace) -> int:
     return 0
 
 
+def _detail_summary(d: dict, content_id: Any) -> dict:
+    """把 detail 接口响应整理成便于核对的结构。
+
+    实测：likeCount / viewCount / reviewState / formatType / quoteCount / topics 在顶层；
+    contentList[0] 有 contentId/title/content/publishTime/author/tagList/imageList/pluginInfo。
+    """
+    top = d if isinstance(d, dict) else {}
+    first = ((top.get("contentList") or [{}])[0] or {})
+    out: dict = {}
+    for k in ("category", "commentNum", "viewCount", "shareUrl", "articleBodyOssUrl"):
+        v = top.get(k)
+        if v is None:
+            v = first.get(k)
+        if v is not None:
+            out[k] = v
+    out["contentId"] = first.get("contentId") or top.get("contentId") or content_id
+    out["title"] = first.get("title") or top.get("title")
+    out["formatType"] = top.get("formatType") if top.get("formatType") is not None else first.get("formatType")
+    out["publishTime"] = first.get("publishTime") or top.get("publishTime")
+    out["likeCount"] = top.get("likeCount") if top.get("likeCount") is not None else first.get("likeCount")
+    out["quoteCount"] = top.get("quoteCount") if top.get("quoteCount") is not None else first.get("quoteCount")
+    out["reviewState"] = top.get("reviewState") if top.get("reviewState") is not None else first.get("reviewState")
+    if out.get("reviewState") is not None:
+        out["reviewStateText"] = _review_state_text(out["reviewState"])
+    out["topics"] = top.get("topics") if top.get("topics") is not None else first.get("topics")
+    author = first.get("author") or top.get("author") or {}
+    out["author"] = author.get("nickName") if isinstance(author, dict) else author
+    out["content"] = _clip(first.get("content") or top.get("content"), 600)
+    if first.get("contentOssUrl"):
+        out["contentOssUrl"] = first.get("contentOssUrl")
+    tl = first.get("tagList") if first.get("tagList") is not None else top.get("tagList")
+    if tl is not None:
+        out["tagList"] = tl
+    imgs = first.get("imageList") if first.get("imageList") is not None else top.get("imageList")
+    if imgs is not None:
+        out["imageCount"] = len(imgs)
+        out["imageList"] = [
+            (x.get("url") or x.get("displayUrl") or x.get("ossUrl")) if isinstance(x, dict) else x
+            for x in imgs
+        ]
+    plugins = first.get("pluginInfo") if first.get("pluginInfo") is not None else top.get("pluginInfo")
+    if plugins is not None:
+        out["pluginInfo"] = plugins
+    if not first and not top.get("category"):
+        out["warning"] = "contentList 为空：帖子可能已删除、审核中不可见，或 contentId 不存在"
+    return out
+
+
 def cmd_detail(args: argparse.Namespace) -> int:
     d = api.content_detail(args.content_id)
     if isinstance(d, dict):
-        first = (d.get("contentList") or [{}])[0] or {}
-        out = {k: d.get(k) for k in ("category", "commentNum", "viewCount", "shareUrl", "articleBodyOssUrl") if k in d}
-        out["contentId"] = first.get("contentId") or args.content_id
-        out["title"] = first.get("title") or d.get("title")
-        out["formatType"] = first.get("formatType")
-        out["publishTime"] = first.get("publishTime")
-        out["likeCount"] = first.get("likeCount")
-        author = first.get("author") or d.get("author") or {}
-        out["author"] = author.get("nickName") if isinstance(author, dict) else author
-        out["content"] = _clip(first.get("content") or d.get("content"), 600)
-        if first.get("contentOssUrl"):
-            out["contentOssUrl"] = first.get("contentOssUrl")
-        _out(_json(out))
+        _out(_json(_detail_summary(d, args.content_id)))
     else:
         _out(str(d)[:2000])
     return 0
@@ -223,11 +285,235 @@ def cmd_detail(args: argparse.Namespace) -> int:
 
 def cmd_timeline(args: argparse.Namespace) -> int:
     d = api.user_timeline(args.author_id)
-    rows = d.get("contentDataList") or []
+    rows = d.get("contentDataList") or d.get("contentList") or []
+    if getattr(args, "json", False):
+        _out(_json({"count": len(rows), "posts": [api.brief_post(r) for r in rows]}))
+        return 0
     _out(f"作者 {args.author_id} 的帖子：{len(rows)} 条")
     _hr()
+    full = bool(getattr(args, "full", False))
     for i, r in enumerate(rows, 1):
-        _print_post_row(i, api.brief_post(r))
+        _print_post_row(i, api.brief_post(r), full=full)
+    return 0
+
+
+def cmd_comments(args: argparse.Namespace) -> int:
+    d = api.comments(args.content_id, size=args.size, cursor=getattr(args, "cursor", None))
+    rows = d.get("commentList") or []
+    if getattr(args, "json", False):
+        _out(_json({"contentId": args.content_id, "commentNum": d.get("commentNum"),
+                    "nextCursor": d.get("nextCursor"), "commentList": rows}))
+        return 0
+    total = d.get("commentNum")
+    _out(f"帖子 {args.content_id} 评论：本页 {len(rows)} 条 / 评论数 {total if total is not None else '—'}  nextCursor={d.get('nextCursor')}")
+    _hr()
+    for i, c in enumerate(rows, 1):
+        mark = " [作者]" if str(c.get("isAuthorSelf")) == "1" else ""
+        _out(f"[{i}] {c.get('commentId')} {c.get('userName')}{mark} orbitLevel={c.get('orbitLevel')} "
+             f"official={c.get('officialStatus')} 加入={_fmt_time(c.get('joinTime'))} 赞={c.get('likeNum')} 回复={len(c.get('replies') or [])}")
+        _out(f"    {_clip(c.get('comment') or c.get('content'), 200)}")
+        for j, rp in enumerate(c.get("replies") or [], 1):
+            if isinstance(rp, dict):
+                _out(f"    -> {j} {rp.get('userName')}: {_clip(rp.get('comment') or rp.get('content'), 160)}")
+    return 0
+
+
+def cmd_delete(args: argparse.Namespace) -> int:
+    cid = str(args.content_id).strip()
+    if not cid:
+        _out("缺少 contentId")
+        return 2
+    _out(f"将删除帖子 {cid}：删除不可逆；结算时已删除/下线的帖子不计奖；删前请确认本周还有别的通过审核原创帖在线。")
+    if not _require_login():
+        return 2
+    if not _confirm("确认删除这条帖子？", args.yes):
+        return 2
+    r = bridge.delete_post({"contentId": cid})
+    _out(_json(r))
+    return 0 if r.get("ok") else 1
+
+
+def cmd_comment(args: argparse.Namespace) -> int:
+    cid = str(args.content_id).strip()
+    text = (args.text or "").strip()
+    if not cid or not text:
+        _out("需要 content_id 和 --text")
+        return 2
+    payload: dict = {"contentId": cid, "comment": text}
+    if getattr(args, "reply_to", None):
+        payload["replayTo"] = str(args.reply_to)
+    _out(f"将评论帖子 {cid}（{'回复 ' + str(args.reply_to) if args.reply_to else '顶层评论'}，{_js_len(text)} 字）")
+    if not _require_login():
+        return 2
+    if not _confirm("确认发表这条评论？", args.yes):
+        return 2
+    r = bridge.post_comment(payload)
+    _out(_json(r))
+    return 0 if r.get("ok") else 1
+
+
+def cmd_comment_del(args: argparse.Namespace) -> int:
+    cid = str(args.content_id).strip()
+    cmid = str(args.comment_id).strip()
+    if not cid or not cmid:
+        _out("需要 --content-id 和 --comment-id")
+        return 2
+    _out(f"将删除评论 {cmid}（帖子 {cid}）：不可逆")
+    if not _require_login():
+        return 2
+    if not _confirm("确认删除这条评论？", args.yes):
+        return 2
+    r = bridge.delete_comment({"commentId": cmid, "contentId": cid})
+    _out(_json(r))
+    return 0 if r.get("ok") else 1
+
+
+def cmd_scheduled(args: argparse.Namespace) -> int:
+    r = bridge.ont_call("GET", "/priapi/v5/content/ugc/scheduled/list", {})
+    if getattr(args, "json", False):
+        _out(_json(r))
+        return 0 if r.get("ok") else 1
+    if not r.get("ok"):
+        _out(f"读取定时帖失败：{r.get('code')} {r.get('msg')}")
+        return 1
+    d = r.get("data") or {}
+    items = (d.get("scheduledItems") if isinstance(d, dict) else None) or []
+    _out(f"定时帖：{len(items)} 条")
+    _hr()
+    for i, it in enumerate(items, 1):
+        if not isinstance(it, dict):
+            continue
+        _out(f"[{i}] contentId={it.get('contentId')} 时间={_fmt_time(it.get('scheduledAt'))} "
+             f"标题/摘要={_clip(it.get('title') or it.get('content'), 80)}")
+    return 0
+
+
+def cmd_unschedule(args: argparse.Namespace) -> int:
+    ids = [str(x).strip() for x in (args.content_id or []) if str(x).strip()]
+    if not ids:
+        _out("需要至少一个 contentId")
+        return 2
+    _out("将取消定时：" + ", ".join(ids))
+    if not _require_login():
+        return 2
+    if not _confirm("确认取消这些定时帖？", args.yes):
+        return 2
+    r = bridge.delete_scheduled({"contentIdList": ids})
+    _out(_json(r))
+    return 0 if r.get("ok") else 1
+
+
+# ---------------------------------------------------------------------------
+# 发布前只读检查（lint）：不联网
+# ---------------------------------------------------------------------------
+
+_LINT_REDLINE_ERROR = ["稳赚", "必涨", "包回本", "保证收益"]
+_LINT_REDLINE_WARN = [
+    "关注看后续", "点赞过百", "评论区扣1", "评论区扣 1", "不服来辩", "加我", "私信我", "微信",
+    "QQ", "Telegram", "进群", "带单", "返佣", "邀请码", "跟我做", "抄作业", "你敢跟吗",
+    "跟不跟", "要不要抄作业",
+]
+_LINT_AIFLAVOR = ["综合来看", "值得注意的是", "总体来说", "数据上", "存量博弈", "剧本一", "维度一",
+                  "说到底", "归根结底", "换句话讲"]
+_LINT_REL_TIME = ["今晚", "今天", "明天", "明早", "昨天", "昨晚", "本周", "下周", "周末"]
+
+
+def lint_text(text: str) -> dict:
+    """草稿的发布前只读检查；返回 errors / warnings / infos / stats。"""
+    text = (text or "").strip()
+    errors: list = []
+    warnings: list = []
+    infos: list = []
+    n = _js_len(text)
+    if not text:
+        errors.append("正文为空")
+    if n > POST_MAX_CHARS:
+        errors.append(f"正文过长：{n} 字（上限 {POST_MAX_CHARS}，JS UTF-16 码元）")
+    cash_tags = list(dict.fromkeys(re.findall(r"\$[A-Za-z][A-Za-z0-9]{1,11}", text)))
+    if len(cash_tags) > MAX_CASH_TAGS:
+        errors.append(f"币种标签过多：{len(cash_tags)} 个（最多 {MAX_CASH_TAGS}）：{', '.join(cash_tags)}")
+    hash_tags = re.findall(r"#[^\s#]+", text)
+    if len(hash_tags) > MAX_TOPIC_TAGS:
+        errors.append(f"话题标签过多：{len(hash_tags)} 个（前端只允许 {MAX_TOPIC_TAGS} 个）：{', '.join(hash_tags)}")
+    if "不构成投资建议" not in text or "盈亏自负" not in text:
+        errors.append("缺少风险提示句：需含「不构成投资建议」和「盈亏自负」")
+    ending = "空"
+    if text:
+        last = text[-1]
+        if last in "?？":
+            ending = "问号"
+            warnings.append("结尾是问句：最近 2 条问过就先不问（查 published.md 结尾类型）；想问就留，不想问自然收住")
+        elif last == "。":
+            ending = "句号"
+        else:
+            ending = f"字符 {last!r}"
+    questions = text.count("?") + text.count("？")
+    for w in _LINT_REDLINE_ERROR:
+        if w in text:
+            errors.append(f"红线词：{w}")
+    for w in _LINT_REDLINE_WARN:
+        if w in text:
+            warnings.append(f"疑似红线词：{w}（诱导互动/引流/荐单类）")
+    if "@" in text:
+        warnings.append(f"含 @ ×{text.count('@')}：不 @ 无关账号；只有活动说明明确要求才 @")
+    urls = re.findall(r"https?://\S+", text)
+    if urls:
+        warnings.append(f"含链接 {len(urls)} 个：帖子不写站外链接")
+    addrs = re.findall(r"0x[0-9a-fA-F]{20,}", text)
+    if addrs:
+        warnings.append(f"疑似钱包/合约地址 {len(addrs)} 个：打码，不写去链上查")
+    for w in _LINT_AIFLAVOR:
+        if w in text:
+            warnings.append(f"AI 味/套话词：{w}")
+    if "▍" in text:
+        infos.append("含 ▍：A2 可用；别叠加「剧本一」式标签/等长对称段")
+    rel_hits = [w for w in _LINT_REL_TIME if w in text]
+    if rel_hits:
+        infos.append("含相对时间词：" + "、".join(rel_hits) + "（鼓励多用、更像真人；发布当天有效，跨天/改期核对指错的词）")
+    wo = text.count("我")
+    if text and wo == 0:
+        warnings.append("全文没有「我」：加第一人称 / 我的看法")
+    elif any(k in text for k in ("我的看法", "我判断", "我看", "我的计划")):
+        infos.append("含观点/计划词（我的看法 / 我判断 / 我看 / 我的计划）")
+    if "空仓" in text:
+        infos.append("含「空仓」字样（可选；写了要带止损）")
+    stats = {
+        "chars": n,
+        "cash_tags": cash_tags,
+        "cash_count": len(cash_tags),
+        "hash_tags": hash_tags,
+        "hash_count": len(hash_tags),
+        "questions": questions,
+        "ending": ending,
+        "wo": wo,
+    }
+    return {"errors": errors, "warnings": warnings, "infos": infos, "stats": stats}
+
+
+def cmd_lint(args: argparse.Namespace) -> int:
+    try:
+        text = open(args.text_file, encoding="utf-8").read().strip()
+    except OSError as e:
+        _out(f"读取草稿失败：{e}")
+        return 2
+    res = lint_text(text)
+    st = res["stats"]
+    _out(f"== lint: {args.text_file} ==")
+    _out(f"字数 {st['chars']}（≤{POST_MAX_CHARS} JS UTF-16）；$币种 {st['cash_count']} 个 {st['cash_tags']}；"
+         f"#话题 {st['hash_count']} 个 {st['hash_tags']}；问号 {st['questions']} 个；『我』{st['wo']} 次；结尾 {st['ending']}")
+    for x in res["errors"]:
+        _out("  [错误] " + x)
+    for x in res["warnings"]:
+        _out("  [提醒] " + x)
+    for x in res["infos"]:
+        _out("  [提示] " + x)
+    if res["errors"]:
+        _out("结论：有错误（先改再 dry-run）")
+        return 1
+    if res["warnings"]:
+        _out("结论：无错误，有提醒（逐条确认）")
+        return 0
+    _out("结论：通过")
     return 0
 
 
@@ -665,6 +951,23 @@ def _confirm(question: str, yes: bool) -> bool:
     return ans in ("y", "yes", "是")
 
 
+def _publish_content_id(r: dict) -> str:
+    d = r.get("data")
+    if isinstance(d, dict):
+        for k in ("contentId", "id", "contentID"):
+            if d.get(k):
+                return str(d[k])
+    return ""
+
+
+def _print_publish_footer(r: dict, payload: dict) -> None:
+    cid = _publish_content_id(r)
+    if cid:
+        _out(f"contentId={cid}")
+        _out(f"链接={api.post_url(cid)}")
+    _out(f"publishId={payload.get('publishId')}（失败/超时重试时复用 --publish-id；先 timeline/detail 确认没有发出）")
+
+
 def _require_login() -> bool:
     try:
         if bridge.login_state():
@@ -744,20 +1047,156 @@ def _resolve_topic_keys(
     return keys, unresolved
 
 
-def _validate_schedule(scheduled_at_ms: int) -> Optional[str]:
+SELF_AUTHOR_ID = "913845612310216704"
+ALLOWED_PLUGIN_TYPES = {"futures", "spot", "bots", "chart", "prediction", "sfp", "option", "events", "KLine"}
+
+
+def _min_interval_minutes() -> int:
+    """读取 publishPermission.minTimeInterval（读不到时退回 15 分钟）。"""
+    try:
+        st = bridge.orbit_account_state()
+        v = st.get("minTimeInterval")
+        if v not in (None, ""):
+            iv = int(v)
+            if iv > 0:
+                return iv
+    except Exception:  # noqa: BLE001
+        pass
+    return MIN_SCHEDULE_MINUTES
+
+
+def _check_last_post_interval(scheduled_at_ms: int, min_minutes: int) -> Optional[str]:
+    """定时时间距上一条已发帖是否 ≥ min_minutes（网络失败时放行，返回 None）。"""
+    try:
+        d = api.user_timeline(SELF_AUTHOR_ID)
+        rows = d.get("contentDataList") or d.get("contentList") or []
+        latest = 0
+        for r in rows:
+            try:
+                v = int(r.get("publishTime") or 0)
+                if v > latest:
+                    latest = v
+            except Exception:  # noqa: BLE001
+                continue
+        if latest and scheduled_at_ms < latest + min_minutes * 60 * 1000:
+            return (f"距上一条发布不足 {min_minutes} 分钟（上一条 {_fmt_time(latest)}；定时 {_fmt_time(scheduled_at_ms)}）")
+    except Exception:  # noqa: BLE001
+        return None
+    return None
+
+
+def _validate_schedule(scheduled_at_ms: int, min_minutes: int = MIN_SCHEDULE_MINUTES) -> Optional[str]:
     """定时发布时间校验（前端：≥ now + minTimeInterval 分钟，且 ≤ now + 1 年 - 1 天）。"""
     now = int(time.time() * 1000)
-    if scheduled_at_ms < now + MIN_SCHEDULE_MINUTES * 60 * 1000:
-        return f"定时时间太近：至少要在当前时间 {MIN_SCHEDULE_MINUTES} 分钟之后"
+    if scheduled_at_ms < now + min_minutes * 60 * 1000:
+        return f"定时时间太近：至少要在当前时间 {min_minutes} 分钟之后"
     if scheduled_at_ms > now + 364 * 24 * 3600 * 1000:
         return "定时时间超过上限（最多 1 年 - 1 天）"
     return None
 
 
+def _validate_plugin_list(plugin_list: Any) -> tuple:
+    """校验 --plugin-file 内容；返回 (errors, warnings)。"""
+    errors: list = []
+    warnings: list = []
+    if not isinstance(plugin_list, list) or len(plugin_list) != 1:
+        errors.append("plugin 文件必须是恰好 1 个元素的 JSON 数组（短帖前端限 1 个插件）")
+        return errors, warnings
+    p = plugin_list[0]
+    if not isinstance(p, dict):
+        errors.append("plugin 元素必须是对象")
+        return errors, warnings
+    t = p.get("type")
+    if t not in ALLOWED_PLUGIN_TYPES:
+        errors.append(f"plugin type={t!r} 不在可用类型里：{sorted(ALLOWED_PLUGIN_TYPES)}")
+        return errors, warnings
+    if t != "prediction":
+        return errors, warnings
+    md = p.get("metaData")
+    info = None
+    if isinstance(md, str):
+        try:
+            info = json.loads(md)
+        except Exception as e:  # noqa: BLE001
+            errors.append(f"prediction.metaData 不是合法 JSON 字符串：{e}")
+    elif isinstance(md, dict):
+        info = md
+    else:
+        errors.append("prediction.metaData 缺失（应为 JSON 字符串）")
+    if not isinstance(info, dict):
+        if errors:
+            return errors, warnings
+        errors.append("prediction.metaData 解析后不是对象")
+        return errors, warnings
+    ev = info.get("eventInfo") or {}
+    if not isinstance(ev, dict):
+        errors.append("prediction 缺少 eventInfo")
+        return errors, warnings
+    st = ev.get("cardStatus")
+    if st != "active":
+        errors.append(f"预测事件 cardStatus={st!r}，不是 active，不能挂")
+    now = int(time.time() * 1000)
+    te = ev.get("tradingEndTime")
+    te_i = None
+    try:
+        te_i = int(te)
+        remain_h = (te_i - now) / 3600000.0
+        if remain_h < 6:
+            errors.append(f"预测事件距 tradingEndTime 仅 {remain_h:.1f} 小时（<6 小时或已结束），不能挂")
+    except Exception:  # noqa: BLE001
+        errors.append("prediction 缺少合法 tradingEndTime（毫秒）")
+    eid = str(ev.get("eventId") or "")
+    dl = str(p.get("deepLink") or "")
+    if not eid:
+        errors.append("prediction 缺少 eventInfo.eventId")
+    elif dl and f"eventId={eid}" not in dl:
+        errors.append("deepLink 里的 eventId 与 eventInfo.eventId 不一致")
+    pd = info.get("pluginDateTime")
+    try:
+        age_min = (now - int(pd)) / 60000.0
+        if age_min > 60:
+            warnings.append(f"pluginDateTime 距现在 {age_min:.0f} 分钟，发布前建议重抓 metaData 刷新概率与 pluginDateTime")
+    except Exception:  # noqa: BLE001
+        warnings.append("prediction 缺少 pluginDateTime（建议刷新为当前毫秒）")
+    warnings.append(f"预测卡：eventId={eid} eventTitle={ev.get('eventTitle')!r} cardStatus={st} tradingEndTime={_fmt_time(te_i)}")
+    return errors, warnings
+
+
+def _check_can_post() -> tuple:
+    """OrbitGuard 门禁（发帖/长文真实发布前调用）；返回 (ok, message)。"""
+    try:
+        st = bridge.orbit_account_state()
+    except Exception as e:  # noqa: BLE001
+        return False, f"读取发帖门禁失败：{e}"
+    if not st.get("ok"):
+        return False, "读取发帖门禁失败（orbit_account_state not ok）"
+    if not st.get("canPost"):
+        return False, f"发帖门禁未通过：blockReason={st.get('blockReason')}"
+    return True, ""
+
+
+def _append_publish_ledger(entry: dict) -> None:
+    """把发布尝试/结果追加到 _research/style/publish_attempts.jsonl（不含任何凭据）。"""
+    try:
+        root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        path = os.path.join(root, "_research", "style", "publish_attempts.jsonl")
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        rec = {"ts": _dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S")}
+        rec.update(entry)
+        with open(path, "a", encoding="utf-8") as f:
+            f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+    except Exception:  # noqa: BLE001
+        pass
+
+
 def cmd_post(args: argparse.Namespace) -> int:
     content = args.text
     if args.text_file:
-        content = open(args.text_file, encoding="utf-8").read().strip()
+        try:
+            content = open(args.text_file, encoding="utf-8").read().strip()
+        except OSError as e:
+            _out(f"读取 --text-file 失败：{e}")
+            return 2
     if not content:
         _out("内容为空：用 --text 或 --text-file 提供正文")
         return 2
@@ -765,9 +1204,14 @@ def cmd_post(args: argparse.Namespace) -> int:
     errs = _validate_post_inputs(content, cash_tag_coins=args.cash_tag, topic_titles=args.topic)
     if args.image and len(args.image) > POST_MAX_IMAGES:
         errs.append(f"图片过多：{len(args.image)} 张（短帖最多 {POST_MAX_IMAGES} 张）")
-    scheduled_at_ms = parse_schedule(args.schedule) if args.schedule else None
-    if scheduled_at_ms:
-        e = _validate_schedule(scheduled_at_ms)
+    scheduled_at_ms = None
+    if args.schedule:
+        scheduled_at_ms = parse_schedule(args.schedule)
+        min_interval = _min_interval_minutes()
+        e = _validate_schedule(scheduled_at_ms, min_interval)
+        if e:
+            errs.append(e)
+        e = _check_last_post_interval(scheduled_at_ms, min_interval)
         if e:
             errs.append(e)
     if errs:
@@ -779,58 +1223,90 @@ def cmd_post(args: argparse.Namespace) -> int:
     for name in unresolved:
         _out(f"警告：话题 #{name} 没能查到话题 id（activityKey 为空），服务端很可能不识别该话题标签；"
              f"可先用 `python -m orbit topics` 查 id 后通过 --topic-id 指定。")
+    if unresolved and not args.dry_run:
+        _out("错误：有话题没解析到 activityKey，非 dry-run 拒绝发布（请用 --topic-id 显式指定，或去掉 --topic）。")
+        return 2
 
     # 可选插件卡（pluginList）：--plugin-file 指向 JSON 列表文件，如预测卡 [{type:"prediction", createTime, metaData, ...}]
     plugin_list = None
     if getattr(args, "plugin_file", None):
         try:
             plugin_list = json.loads(open(args.plugin_file, encoding="utf-8").read())
-            if not isinstance(plugin_list, list) or not plugin_list:
-                raise ValueError("plugin 文件必须是非空 JSON 数组")
         except Exception as e:  # noqa: BLE001
             _out(f"参数错误：读取 --plugin-file 失败：{e}")
             return 2
+        perrs, pwarns = _validate_plugin_list(plugin_list)
+        for w in pwarns:
+            _out("提醒：" + w)
+        if perrs:
+            for e in perrs:
+                _out("参数错误：" + e)
+            return 2
 
-    image_list = []
-    for p in args.image or []:
-        if args.dry_run:
-            image_list.append({"url": f"<dry-run:{os.path.basename(p)}>", "width": "0", "height": "0", "fileSize": "0"})
-        else:
-            image_list.append(upload_image(p))
+    def _dry_image_list() -> list:
+        return [{"url": f"<dry-run:{os.path.basename(p)}>", "width": "0", "height": "0", "fileSize": "0"}
+                for p in args.image or []]
 
-    payload = build_post_payload(
-        content,
-        title=args.title,
-        image_list=image_list or None,
-        cash_tag_coins=args.cash_tag,
-        topic_titles=args.topic,
-        topic_keys=topic_keys,
-        plugin_list=plugin_list,
-        sentiment=args.sentiment,
-        scheduled_at_ms=scheduled_at_ms,
-        content_id=args.content_id,
-        group=args.group,
-    )
+    def _build_post(image_list: list) -> dict:
+        return build_post_payload(
+            content,
+            title=args.title,
+            image_list=image_list or None,
+            cash_tag_coins=args.cash_tag,
+            topic_titles=args.topic,
+            topic_keys=topic_keys,
+            plugin_list=plugin_list,
+            sentiment=args.sentiment,
+            scheduled_at_ms=scheduled_at_ms,
+            content_id=args.content_id,
+            publish_id=getattr(args, "publish_id", None),
+            group=args.group,
+        )
 
-    _out("== /priapi/v5/content/ugc/publish 请求体 ==")
-    _out(_json(payload))
     if args.dry_run:
+        payload = _build_post(_dry_image_list())
+        _out("== /priapi/v5/content/ugc/publish 请求体 ==")
+        _out(_json(payload))
         _out("(dry-run：未发送)")
         return 0
 
+    # 真实发布：先登录、门禁、确认，再上传图片（避免未登录/取消时留下孤儿图）
     if not _require_login():
         return 2
-    if not _confirm("确认发布这条帖子？", args.yes):
-        return 0
+    ok, msg = _check_can_post()
+    if not ok:
+        _out(msg)
+        return 2
+    if not _confirm(f"确认发布这条帖子？（将上传 {len(args.image or [])} 张图片并发布）", args.yes):
+        return 2
 
+    image_list = [upload_image(p) for p in args.image or []]
+    payload = _build_post(image_list)
+    _out("== /priapi/v5/content/ugc/publish 请求体 ==")
+    _out(_json(payload))
+    _append_publish_ledger({
+        "event": "attempt", "kind": "post", "publishId": payload.get("publishId"),
+        "contentId": args.content_id, "scheduledAt": scheduled_at_ms, "chars": _js_len(content),
+        "images": len(image_list),
+    })
     r = bridge.publish_post(payload)
     _out("== 响应 ==")
     _out(_json(r))
+    _print_publish_footer(r, payload)
+    _append_publish_ledger({
+        "event": "result", "kind": "post", "publishId": payload.get("publishId"),
+        "ok": bool(r.get("ok")), "code": r.get("code"), "msg": r.get("msg"),
+        "contentId": _publish_content_id(r) or None,
+    })
     return 0 if r.get("ok") else 1
 
 
 def cmd_article(args: argparse.Namespace) -> int:
-    md = open(args.file, encoding="utf-8").read()
+    try:
+        md = open(args.file, encoding="utf-8").read()
+    except OSError as e:
+        _out(f"读取 --file 失败：{e}")
+        return 2
     body = markdown_to_article_body(md)
     n_blocks = len(body.get("blocks", []))
     n_chars = article_body_text_length(body)
@@ -847,43 +1323,67 @@ def cmd_article(args: argparse.Namespace) -> int:
     if n_images > ARTICLE_MAX_IMAGES:
         _out(f"图片过多：{n_images} 张（长文最多 {ARTICLE_MAX_IMAGES} 张）")
         return 2
+    scheduled_at_ms = None
     if args.schedule:
-        e = _validate_schedule(parse_schedule(args.schedule))
+        scheduled_at_ms = parse_schedule(args.schedule)
+        min_interval = _min_interval_minutes()
+        e = _validate_schedule(scheduled_at_ms, min_interval)
+        if e:
+            _out("参数错误：" + e)
+            return 2
+        e = _check_last_post_interval(scheduled_at_ms, min_interval)
         if e:
             _out("参数错误：" + e)
             return 2
 
-    cover = None
-    if args.cover_file:
-        if args.dry_run:
-            cover = {"url": f"<dry-run:{os.path.basename(args.cover_file)}>", "width": "0", "height": "0", "fileSize": "0"}
-        else:
-            img = upload_image(args.cover_file)
-            cover = {"url": img["url"], "width": img["width"], "height": img["height"], "fileSize": img["fileSize"]}
+    def _build_article(cover_photo: Optional[dict]) -> dict:
+        return build_article_payload(
+            args.title.strip(), body,
+            cover_photo=cover_photo,
+            draft_id=args.draft_id,
+            publish_id=getattr(args, "publish_id", None),
+            scheduled_at_ms=scheduled_at_ms,
+            content_id=args.content_id,
+        )
 
-    scheduled_at_ms = parse_schedule(args.schedule) if args.schedule else None
-    payload = build_article_payload(
-        args.title.strip(), body,
-        cover_photo=cover,
-        draft_id=args.draft_id,
-        scheduled_at_ms=scheduled_at_ms,
-        content_id=args.content_id,
-    )
-
-    _out(f"== /priapi/v5/content/article/publish 请求体 ==（{n_blocks} 个 block，约 {n_chars} 字，{n_images} 张图）")
-    _out(_json(payload)[:4000] + ("\n...(截断)" if len(_json(payload)) > 4000 else ""))
     if args.dry_run:
+        cover = ({"url": f"<dry-run:{os.path.basename(args.cover_file)}>", "width": "0", "height": "0", "fileSize": "0"}
+                 if args.cover_file else None)
+        payload = _build_article(cover)
+        _out(f"== /priapi/v5/content/article/publish 请求体 ==（{n_blocks} 个 block，约 {n_chars} 字，{n_images} 张图）")
+        _out(_json(payload)[:4000] + ("\n...(截断)" if len(_json(payload)) > 4000 else ""))
         _out("(dry-run：未发送)")
         return 0
 
     if not _require_login():
         return 2
+    ok, msg = _check_can_post()
+    if not ok:
+        _out(msg)
+        return 2
     if not _confirm("确认发布这篇文章？", args.yes):
-        return 0
+        return 2
 
+    cover = None
+    if args.cover_file:
+        img = upload_image(args.cover_file)
+        cover = {"url": img["url"], "width": img["width"], "height": img["height"], "fileSize": img["fileSize"]}
+    payload = _build_article(cover)
+    _out(f"== /priapi/v5/content/article/publish 请求体 ==（{n_blocks} 个 block，约 {n_chars} 字，{n_images} 张图）")
+    _out(_json(payload)[:4000] + ("\n...(截断)" if len(_json(payload)) > 4000 else ""))
+    _append_publish_ledger({
+        "event": "attempt", "kind": "article", "publishId": payload.get("publishId"),
+        "contentId": args.content_id, "scheduledAt": scheduled_at_ms, "blocks": n_blocks, "chars": n_chars,
+    })
     r = bridge.publish_article(payload)
     _out("== 响应 ==")
     _out(_json(r))
+    _print_publish_footer(r, payload)
+    _append_publish_ledger({
+        "event": "result", "kind": "article", "publishId": payload.get("publishId"),
+        "ok": bool(r.get("ok")), "code": r.get("code"), "msg": r.get("msg"),
+        "contentId": _publish_content_id(r) or None,
+    })
     return 0 if r.get("ok") else 1
 
 
@@ -957,7 +1457,47 @@ def build_parser() -> argparse.ArgumentParser:
 
     sp = sub.add_parser("timeline", help="作者时间线")
     sp.add_argument("author_id")
+    sp.add_argument("--full", action="store_true", help="打印完整正文（默认截断 140 字）")
+    sp.add_argument("--json", action="store_true", help="输出 JSON（含 reviewState/tagList/imageList/pluginInfo）")
     sp.set_defaults(func=cmd_timeline)
+
+    sp = sub.add_parser("comments", help="只读：帖子评论列表（发后值守 / 发前看上一帖）")
+    sp.add_argument("content_id")
+    sp.add_argument("--size", type=int, default=20)
+    sp.add_argument("--cursor", default=None)
+    sp.add_argument("--json", action="store_true", help="输出 JSON（commentList 原样）")
+    sp.set_defaults(func=cmd_comments)
+
+    sp = sub.add_parser("lint", help="发布前只读检查（不联网）：字数/标签/风险句/红线词/AI 味词/相对时间词 等")
+    sp.add_argument("--text-file", required=True, help="草稿文件路径（UTF-8）")
+    sp.set_defaults(func=cmd_lint)
+
+    sp = sub.add_parser("delete", help="删除自己的帖子（不可逆；需 --yes）")
+    sp.add_argument("content_id")
+    sp.add_argument("--yes", action="store_true", help="跳过交互确认直接提交")
+    sp.set_defaults(func=cmd_delete)
+
+    sp = sub.add_parser("comment", help="评论 / 回复帖子（需 --yes）")
+    sp.add_argument("content_id")
+    sp.add_argument("--text", required=True, help="评论内容")
+    sp.add_argument("--reply-to", default=None, help="回复某条评论时传对方 commentId（replayTo）")
+    sp.add_argument("--yes", action="store_true", help="跳过交互确认直接提交")
+    sp.set_defaults(func=cmd_comment)
+
+    sp = sub.add_parser("comment-del", help="删除评论（帖主/本人；需 --yes）")
+    sp.add_argument("--content-id", required=True)
+    sp.add_argument("--comment-id", required=True)
+    sp.add_argument("--yes", action="store_true", help="跳过交互确认直接提交")
+    sp.set_defaults(func=cmd_comment_del)
+
+    sp = sub.add_parser("scheduled", help="只读：定时帖列表")
+    sp.add_argument("--json", action="store_true")
+    sp.set_defaults(func=cmd_scheduled)
+
+    sp = sub.add_parser("unschedule", help="取消定时帖（需 --yes）")
+    sp.add_argument("content_id", nargs="+", help="要取消的定时帖 contentId（一个或多个）")
+    sp.add_argument("--yes", action="store_true", help="跳过交互确认直接提交")
+    sp.set_defaults(func=cmd_unschedule)
 
     sub.add_parser("whoami", help="当前登录账号 + 星球居民状态（OrbitGuard 口径）").set_defaults(func=cmd_whoami)
     sub.add_parser("drafts", help="草稿列表").set_defaults(func=cmd_drafts)
@@ -975,6 +1515,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--schedule", help="定时发布，格式 'YYYY-MM-DD HH:MM'（本机时区）")
     sp.add_argument("--content-id", help="编辑已定时帖时传原 contentId")
     sp.add_argument("--group", default="USDT")
+    sp.add_argument("--publish-id", help="发布幂等 id（UUID；失败/超时重试时复用同一个，避免重复发）")
     sp.add_argument("--dry-run", action="store_true", help="只打印请求体，不发送")
     sp.add_argument("--yes", action="store_true", help="跳过交互确认直接提交")
     sp.set_defaults(func=cmd_post)
@@ -986,6 +1527,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--draft-id", help="草稿 id（可选）")
     sp.add_argument("--schedule", help="定时发布，格式 'YYYY-MM-DD HH:MM'")
     sp.add_argument("--content-id", help="编辑已定时文章时传原 contentId")
+    sp.add_argument("--publish-id", help="发布幂等 id（UUID；失败/超时重试时复用同一个，避免重复发）")
     sp.add_argument("--dry-run", action="store_true")
     sp.add_argument("--yes", action="store_true")
     sp.set_defaults(func=cmd_article)
@@ -1020,6 +1562,9 @@ def main(argv: Optional[list] = None) -> int:
     except bridge.BridgeError as e:
         _out(f"浏览器桥错误：{e}")
         return 1
+    except (ValueError, OSError) as e:
+        _out(f"参数或文件错误：{e}")
+        return 2
     except KeyboardInterrupt:
         _out("已中断")
         return 130

@@ -418,6 +418,31 @@ def publish_permission() -> dict:
     return ont_call("GET", "/priapi/v5/content/ugc/publishPermission", {})
 
 
+def delete_post(payload: dict) -> dict:
+    """POST /priapi/v5/content/ugc/delete {contentId} —— 删除自己的帖子（不可逆；无额外安全头）。"""
+    return ont_call("POST", "/priapi/v5/content/ugc/delete", payload)
+
+
+def post_comment(payload: dict) -> dict:
+    """POST /priapi/v5/content/user/comment —— 评论 / 回复（字段：contentId, comment, replayTo?, hashTagList?）。"""
+    return ont_call("POST", "/priapi/v5/content/user/comment", payload)
+
+
+def delete_comment(payload: dict) -> dict:
+    """POST /priapi/v5/content/user/comment-del {commentId, contentId} —— 删除评论（帖主/本人）。"""
+    return ont_call("POST", "/priapi/v5/content/user/comment-del", payload)
+
+
+def scheduled_list() -> dict:
+    """GET /priapi/v5/content/ugc/scheduled/list —— 定时帖列表。"""
+    return ont_call("GET", "/priapi/v5/content/ugc/scheduled/list", {})
+
+
+def delete_scheduled(payload: dict) -> dict:
+    """POST /priapi/v5/content/ugc/deleteScheduled {contentIdList} —— 取消定时帖。"""
+    return ont_call("POST", "/priapi/v5/content/ugc/deleteScheduled", payload)
+
+
 def image_presign(request_id: str) -> dict:
     """POST /priapi/v5/content/image/presign —— 取图片上传预签名。"""
     return ont_call("POST", "/priapi/v5/content/image/presign", {"requestId": request_id}, need_sign=False)

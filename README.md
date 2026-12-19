@@ -13,12 +13,13 @@
 | 发帖接口 `POST /priapi/v5/content/ugc/publish` | ✅ 规格已还原 + 客户端写好 + 校验补齐（`python -m orbit post`） |
 | 长文接口 `POST /priapi/v5/content/article/publish` | ✅ 规格已还原 + 客户端写好 + 校验补齐（`python -m orbit article`） |
 | 草稿 / 图片上传 / 删除草稿 | ✅ **已实测**：短帖草稿、长文草稿（9 blocks）、图片 presign→PUT→带图草稿→回读、删除全部 `code 0`；测试草稿已清空 |
-| 真正发布第一帖 / 第一篇文章 | ⏳ 尚未调用（公开动作，等你确认；先 `--dry-run`） |
+| 已发布帖子 | ✅ 已发 2 条短帖：`95856047931264`（2026-12-19 18:37，41,021 浏览 / 1 赞 / 0 评）、`95865417491872`（2026-12-19 21:09，46,646 / 1 / 0）（截至 12-19 22:45 快照）；另有旧帖 `83711507090912`（2026-08-04，1,215 浏览，不参与本周）。详见 `_research/style/published.md` |
+| 工具（只读 + 值守写入） | ✅ `detail` 已修（likeCount / reviewState / tagList / imageList / pluginInfo）；`orbit comments`（只读评论）、`orbit lint`（发布前检查）、`timeline --full/--json`；`orbit delete` / `orbit comment` / `orbit comment-del` / `orbit scheduled` / `orbit unschedule`（写入需 `--yes`，字段来自前端 JS）；`post/article` 支持 `--publish-id`；发布尝试/结果写 `_research/style/publish_attempts.jsonl` |
 | 创作者激励（Orbiter）规则与入口 | 📄 见 `docs/research.md` §1 |
 
 > 说明：`GET /modify-info` 返回 `orbitLevel: 0` 是误导（它只用于资料修改，不参与门禁）；门禁真实口径是
 > `GET /public/user-info?uid=<你的 uid>` → `orbitLevel=1`。`python -m orbit doctor` / `whoami` 会按真实口径显示。
-> 定时窗：本周激励周期到 **2026-12-20 23:59 UTC+8** 结束。
+> 激励周期：每周一 00:00 ~ 周日 23:59 UTC+8（本周 2026-12-14 00:00 ~ 2026-12-20 23:59）；结算前最后 24h（周日 00:00–23:59）不发爆料/吃瓜/争议帖。
 
 ---
 
@@ -35,11 +36,15 @@ D:\Project\okx\
 ├── tests\
 │   ├── test_signing.py         #   签名算法单元测试（与 Node 参考实现对比过向量）
 │   ├── test_payload.py         #   payload 构造 / 前端限制校验单元测试
+│   ├── test_cli_helpers.py     #   detail 字段映射 / lint 检查等单元测试
 │   └── fixtures\sample_article.md
-├── docs\research.md            # 调研报告：接口清单、GitHub 项目、激励规则、客户端对比
-├── docs\content-strategy.md    # 内容大方向与写作方向（定位、栏目、节奏、合规、SOP）
-├── docs\writing-style-analysis.md  # 热门帖写作拆解 v2 大样本：30 作者 × 742 帖 → 10 种风格原型 + 7 套模板 + 检查清单
-├── _research\                  # 调研过程产物（JS chunk、下载的仓库、截图、热门帖样本等）
+├── docs\research.md            # 调研报告：接口清单、GitHub 项目、激励规则、客户端对比、官方红线原文摘录
+├── docs\posting-sop.md         # 发帖 SOP（含 §3.5 发布前唯一检查表、§5.1 发后值守）
+├── docs\topic-radar-and-content-mix.md  # 写前选题雷达（含 X 热搜、爆料 §3.1、相关性三环）
+├── docs\format-library.md      # 格式库（模板轮换表：A1–A7、B–G、雷达类型 + 新增轻量骨架）
+├── docs\content-strategy.md    # 内容大方向与写作方向（定位、内容矩阵、合规红线）
+├── docs\writing-style-analysis.md  # 热门帖写作拆解 v2 大样本：30 作者 × 742 帖 → 风格原型 + 模板 + 去 AI 味清单
+├── _research\                  # 调研过程产物（JS chunk、下载的仓库、截图、热门帖样本等）；_research/style/published.md 例外进 git（发帖台账）
 └── README.md
 ```
 
@@ -57,28 +62,42 @@ python -m orbit doctor
 python -m orbit topics --size 10                 # 话题榜
 python -m orbit topic 94737582999264             # 话题详情 + 热门帖（--latest 看最新）
 python -m orbit search BTC --size 10             # 按币种搜帖
-python -m orbit detail 95488854140512            # 帖子详情
-python -m orbit timeline 926106562207461376      # 某作者时间线
+python -m orbit detail 95488854140512            # 帖子详情（含 reviewState / likeCount / tagList / imageList / pluginInfo）
+python -m orbit comments 95488854140512          # 只读评论列表（--json 原样输出）
+python -m orbit timeline 926106562207461376      # 某作者时间线（--full 打完整正文；--json 原样输出）
 python -m orbit whoami                           # 账号 + 星球居民状态（OrbitGuard 真实口径）
 python -m orbit drafts                           # 草稿列表
 
-# 3) 发短帖（先 dry-run 看请求体；确认后加 --yes 真正发出）
-#    限制：正文 ≤500 字；图片 ≤4 张；$币种标签 ≤3 个；#话题标签 ≤1 个（前端代码）；两次发帖间隔 ≥15 分钟
+# 3) 发布前检查（只读、不联网）
+python -m orbit lint --text-file drafts/2026-12-19-btc-a-3.md
+#    输出：字数（JS UTF-16）/ $ 与 # 数量 / 风险句 / 问号结尾 / 红线词 / AI 味词 / 相对时间词（提示）/ 0x 地址 / 删帖评论高危词 等
+
+# 4) 发短帖（先 dry-run 看请求体；确认后加 --yes 真正发出）
+#    限制：正文 ≤500 字（JS UTF-16）；图片 ≤4 张；$币种标签 ≤3 个；#话题标签 ≤1 个（前端代码）；两次发帖间隔 ≥15 分钟
 python -m orbit post --text 'BTC 今日观察 $BTC #CryptoPostQuantumShift' \
-    --cash-tag BTC --topic CryptoPostQuantumShift --dry-run
+    --cash-tag BTC --topic CryptoPostQuantumShift --topic-id 94737582999264 --dry-run
 python -m orbit post --text '...' --yes
 
-# 4) 发长文（Markdown 文件 → articleBody；标题 ≤100 字，正文 ≤100000 字，图 ≤50 张）
+# 5) 发长文（Markdown 文件 → articleBody；标题 ≤100 字，正文 ≤100000 字，图 ≤50 张）
 python -m orbit article --title "标题" --file tests/fixtures/sample_article.md --dry-run
 python -m orbit article --title "标题" --file article.md --yes
 
-# 5) 草稿（低风险探针；不带 group/publishId/title）
+# 6) 草稿（低风险探针；不带 group/publishId/title）
 python -m orbit draft-save --text '草稿内容 $BTC' --cash-tag BTC --dry-run
+
+# 7) 发后值守 / 写操作（都会先登录 + 交互确认；非交互必须加 --yes）
+python -m orbit scheduled                                   # 只读：定时帖列表（--json 原样）
+python -m orbit unschedule <contentId> --yes                # 取消定时帖
+python -m orbit comment <contentId> --text '回复内容' --yes  # 评论（--reply-to <commentId> 为回复某条评论）
+python -m orbit comment-del --content-id <contentId> --comment-id <commentId> --yes  # 删评（帖主/本人）
+python -m orbit delete <contentId> --yes                    # 删帖（不可逆；删前确认本周还有别的在线原创帖）
 ```
 
 校验规则（`orbit/cli.py`，与前端编辑器一致）：`post` / `draft-save` 会检查 500 字、图片 ≤4、`$币种 ≤3`、`#话题 ≤1`、
 标签必须出现在正文里、定时至少 15 分钟后；`article` 检查标题 ≤100 字、正文 ≤100000 字、图片 ≤50。
-`publishId` 用 36 位 UUID（`crypto.randomUUID()` 同款）；`imageList` 的 width/height/fileSize 为字符串。
+`publishId` 用 36 位 UUID（`crypto.randomUUID()` 同款），可用 `--publish-id` 复用（重试防重复发）；`imageList` 的 width/height/fileSize 为字符串。
+`orbit lint` 只读检查字数、标签、风险句、问号结尾、红线词/相对时间词/AI 味词等（SOP §3.5 用）。
+`post` / `article` 另支持 `--topic-id`、`--plugin-file`（预测卡等）、`--schedule`、`--content-id`。
 
 环境变量（可选）：
 
@@ -139,6 +158,9 @@ python -m orbit draft-save --text '草稿内容 $BTC' --cash-tag BTC --dry-run
 | `GET /priapi/v5/content/ugc/drafts`、`/ugc/draft/{id}`、`POST /ugc/deleteDraft` | 草稿列表/详情/删除 |
 | `POST /priapi/v5/content/image/presign` | 图片上传：`{requestId}` → `{presignUrl, imageUrl}`，再 `PUT presignUrl` 传二进制，`imageUrl` 即 `imageList[].url` |
 | `GET /priapi/v5/content/ugc/publishPermission`、`POST /ugc/agreeTnc` | 发帖权限 / 同意条款 |
+| `POST /priapi/v5/content/ugc/delete {contentId}` | 删除自己的帖子（无额外安全头；**App 手动或后续接 CLI**；删除不可逆，删帖/下线帖不计奖） |
+| `POST /priapi/v5/content/user/comment`、`/user/comment-del` | 评论 / 删评（需 x-sec-token；字段未完全验证，**目前 App 手动**） |
+| `GET /priapi/v5/content/ugc/scheduled/list`、`/ugc/scheduled/detail/{contentId}`、`POST /ugc/deleteScheduled` | 定时帖列表 / 详情 / 删除（未接 CLI） |
 | `GET /priapi/v5/content/orbiter/*` | 创作者（Orbiter）数据：`earnings`、`earnings-history`、`tasks`、`academy`、`profile-summary`、`profile-badges`、`top-posts`、`getKeyMetrics` 等（需登录） |
 
 ### 三、为什么写接口必须在「页面上下文」里调
@@ -172,8 +194,11 @@ python -m orbit draft-save --text '草稿内容 $BTC' --cash-tag BTC --dry-run
 
 ## 内容方向与写作（发帖前必读）
 
-- [`docs/content-strategy.md`](docs/content-strategy.md) —— 大方向：定位「4 年实盘交易者的 BTC/ETH 策略与风控笔记」；T 型内容矩阵（70% 主赛道 / 20–30% 相邻 / 10% 试水）；6 个固定栏目；发帖节奏与合规红线；选题 → 写稿 → dry-run → 发布 SOP。
-- [`docs/writing-style-analysis.md`](docs/writing-style-analysis.md) —— 热门帖写作拆解 **v2 大样本**（30 位作者 × 每人最多 28 帖 = 742 条唯一帖 + 300 条代表帖逐条阅读；另附 v1 369 条候选池）：大盘量化（字数/互动/标签生态、作者内高赞 vs 低赞对比）、**10 种风格原型**（盘面情报模板 / 事件算账 / 新闻播报 / 交易手记忏悔 / 散户情绪日记 / 交易哲学系列 / 新手清单 / 公开单 / 科普长文 / 双语长文）、30 位作者榜单、黄金五段式与逐篇拆解、首句钩子 8 式、语气画像、**7 套可套用模板**（A 盘面速评 / A2 资金面 / B 交易之声手记 / C 事件解读 / D 新手清单 / E 长文 / F 对话反问体 / G 交易纪律系列）、「热帖外壳 + 我们的思考」公式、发布前 10 条检查清单。
+- [`docs/posting-sop.md`](docs/posting-sop.md) —— 发帖 SOP：发前回看上一条 → 选题 / 选格式 → 写稿 → `orbit lint` + dry-run → 定时 / 到点复核 → 发布 → 发后值守 → 登记；**§3.5 是唯一检查表**（含四个勾：去 AI 味 / 结尾跟最近两条 / 话题来源与相关性三环 / 该不该换非盘面）。
+- [`docs/topic-radar-and-content-mix.md`](docs/topic-radar-and-content-mix.md) —— 写前雷达：内容类型掺着来（只有对当前行情/市场有重大冲击的重点内容才优先）；大事件判定；X/推特热搜与 CoinGecko trending；相关性三环；「其他内容」类型库；爆料/吃瓜 §3.1（红线 + 发后值守）。
+- [`docs/format-library.md`](docs/format-library.md) —— 格式库（模板轮换表）：盘面 A1–A7、B–G、雷达类型 + 新增轻量骨架；轮换规则与「能相邻 / 要隔开」速查。
+- [`docs/content-strategy.md`](docs/content-strategy.md) —— 大方向：定位「4 年实盘交易者的 BTC/ETH 策略与风控笔记」；内容矩阵（方向性参考，不设周配额）；栏目参考；合规红线（官方原文摘录见 `docs/research.md`）。
+- [`docs/writing-style-analysis.md`](docs/writing-style-analysis.md) —— 热门帖写作拆解 **v2 大样本**（30 位作者 × 每人最多 28 帖 = 742 条唯一帖 + 300 条代表帖逐条阅读；另附 v1 369 条候选池）：大盘量化、**10 种风格原型**、30 位作者榜单、首句钩子 8 式、语气画像、**模板 A1–A7 / B–G**、§6.4「去 AI 味」清单、「热帖外壳 + 我们的思考」公式；检查清单已合并至 `docs/posting-sop.md` §3.5。
 - 样本原始数据与复现脚本：`_research/style/`（`raw/authors/` 30 个作者 JSON、`authors_report.txt` 统计报告、`author_digest.txt` 代表帖摘录、`collect.py` / `collect_authors.py` / `aggregate_authors.py`）。
 
 ---
@@ -182,6 +207,6 @@ python -m orbit draft-save --text '草稿内容 $BTC' --cash-tag BTC --dry-run
 
 - 只操作星球内容区域；**不进入交易、资产、资金、账户设置**。
 - **不绕过**登录、人脸、验证码；登录由你本人在 Agent Chrome 窗口完成。
-- 发布是**公开且不可撤销**的操作：`post` / `article` 默认需要 `--yes` 或在交互终端里确认；建议永远先 `--dry-run`。
+- 发布是**公开动作**：`post` / `article` 默认需要 `--yes` 或在交互终端里确认；建议永远先 `--dry-run`。发后按 SOP §5.1 值守 / 删帖 / 评论区更正（删帖不可逆，删前先确认本周还有别的通过审核原创帖在线；CLI 暂无写入命令时在 App 手动）。
 - 尊重平台规则与频率限制（每天有发帖上限），不发同质化内容、不刷量。
 - 本项目不保存任何 Cookie、密码或 token 到文件。
