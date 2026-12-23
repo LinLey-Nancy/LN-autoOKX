@@ -41,9 +41,9 @@ D:\Project\okx\
 ├── docs\research.md            # 调研报告：接口清单、GitHub 项目、激励规则、客户端对比、官方红线原文摘录
 ├── docs\posting-sop.md         # 发帖 SOP（含 §3.5 发布前唯一检查表、§5.1 发后值守）
 ├── docs\topic-radar-and-content-mix.md  # 写前选题雷达（含 X 热搜、爆料 §3.1、相关性三环）
-├── docs\format-library.md      # 格式库（模板轮换表：A1–A7、B–G、雷达类型 + 新增轻量骨架）
+├── docs\format-library.md      # 格式库（内容形态轮换表：A1–A7、B–G、雷达类型 + 轻量写法；不是填空模板）
 ├── docs\content-strategy.md    # 内容大方向与写作方向（定位、内容矩阵、合规红线）
-├── docs\writing-style-analysis.md  # 热门帖写作拆解 v2 大样本：30 作者 × 742 帖 → 风格原型 + 模板 + 去 AI 味清单
+├── docs\writing-style-analysis.md  # 热门帖写作拆解 v2 大样本：30 作者 × 742 帖 → 风格原型 + 写法参考 + 去 AI 味清单
 ├── _research\                  # 调研过程产物（JS chunk、下载的仓库、截图、热门帖样本等）；_research/style/published.md 例外进 git（发帖台账）
 └── README.md
 ```
@@ -96,7 +96,7 @@ python -m orbit delete <contentId> --yes                    # 删帖（不可逆
 校验规则（`orbit/cli.py`，与前端编辑器一致）：`post` / `draft-save` 会检查 500 字、图片 ≤4、`$币种 ≤3`、`#话题 ≤1`、
 标签必须出现在正文里、定时至少 15 分钟后；`article` 检查标题 ≤100 字、正文 ≤100000 字、图片 ≤50。
 `publishId` 用 36 位 UUID（`crypto.randomUUID()` 同款），可用 `--publish-id` 复用（重试防重复发）；`imageList` 的 width/height/fileSize 为字符串。
-`orbit lint` 只读检查字数、标签、风险句、问号结尾、红线词/相对时间词/AI 味词等（SOP §3.5 用）。
+`orbit lint` 只读检查字数、标签、风险句、问号结尾、红线词/相对时间词/AI 味词，并硬性拦截模板化/框架化写法（冒号标签含 `• 阻力：`/`一，关键位：`、问答体 `问：…答：…`/`Q：…A：…`/三问三答、模板化喊话问句「大家/你们…？」）（SOP §3.5 用）。
 `post` / `article` 另支持 `--topic-id`、`--plugin-file`（预测卡等）、`--schedule`、`--content-id`。
 
 环境变量（可选）：
@@ -196,9 +196,9 @@ python -m orbit delete <contentId> --yes                    # 删帖（不可逆
 
 - [`docs/posting-sop.md`](docs/posting-sop.md) —— 发帖 SOP：发前回看上一条 → 选题 / 选格式 → 写稿 → `orbit lint` + dry-run → 定时 / 到点复核 → 发布 → 发后值守 → 登记；**§3.5 是唯一检查表**（含四个勾：去 AI 味 / 结尾跟最近两条 / 话题来源与相关性三环 / 该不该换非盘面）。
 - [`docs/topic-radar-and-content-mix.md`](docs/topic-radar-and-content-mix.md) —— 写前雷达：内容类型掺着来（只有对当前行情/市场有重大冲击的重点内容才优先）；大事件判定；X/推特热搜与 CoinGecko trending；相关性三环；「其他内容」类型库；爆料/吃瓜 §3.1（红线 + 发后值守）。
-- [`docs/format-library.md`](docs/format-library.md) —— 格式库（模板轮换表）：盘面 A1–A7、B–G、雷达类型 + 新增轻量骨架；轮换规则与「能相邻 / 要隔开」速查。
+- [`docs/format-library.md`](docs/format-library.md) —— 格式库（内容形态轮换表，不是填空模板）：盘面 A1–A7、B–G、雷达类型 + 轻量写法；轮换规则与「能相邻 / 要隔开」速查；问答体已淘汰。
 - [`docs/content-strategy.md`](docs/content-strategy.md) —— 大方向：定位「4 年实盘交易者的 BTC/ETH 策略与风控笔记」；内容矩阵（方向性参考，不设周配额）；栏目参考；合规红线（官方原文摘录见 `docs/research.md`）。
-- [`docs/writing-style-analysis.md`](docs/writing-style-analysis.md) —— 热门帖写作拆解 **v2 大样本**（30 位作者 × 每人最多 28 帖 = 742 条唯一帖 + 300 条代表帖逐条阅读；另附 v1 369 条候选池）：大盘量化、**10 种风格原型**、30 位作者榜单、首句钩子 8 式、语气画像、**模板 A1–A7 / B–G**、§6.4「去 AI 味」清单、「热帖外壳 + 我们的思考」公式；检查清单已合并至 `docs/posting-sop.md` §3.5。
+- [`docs/writing-style-analysis.md`](docs/writing-style-analysis.md) —— 热门帖写作拆解 **v2 大样本**（30 位作者 × 每人最多 28 帖 = 742 条唯一帖 + 300 条代表帖逐条阅读；另附 v1 369 条候选池）：大盘量化、**10 种风格原型**、30 位作者榜单、首句钩子 8 式、语气画像、**A1–A7 / B–G 写法参考（§7 早期骨架中的冒号标签/问答体已作废，不要照抄）**、§6.4「去 AI 味」清单、「热帖外壳 + 我们的思考」公式；检查清单已合并至 `docs/posting-sop.md` §3.5。
 - 样本原始数据与复现脚本：`_research/style/`（`raw/authors/` 30 个作者 JSON、`authors_report.txt` 统计报告、`author_digest.txt` 代表帖摘录、`collect.py` / `collect_authors.py` / `aggregate_authors.py`）。
 
 ---

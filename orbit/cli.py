@@ -413,9 +413,51 @@ _LINT_REDLINE_WARN = [
     "QQ", "Telegram", "进群", "带单", "返佣", "邀请码", "跟我做", "抄作业", "你敢跟吗",
     "跟不跟", "要不要抄作业",
 ]
-_LINT_AIFLAVOR = ["综合来看", "值得注意的是", "总体来说", "数据上", "存量博弈", "剧本一", "维度一",
-                  "说到底", "归根结底", "换句话讲"]
+_LINT_AIFLAVOR = ["综合来看", "值得注意的是", "总体来说", "数据上", "存量博弈",
+                  "说到底", "归根结底", "换句话讲", "综上所述", "总而言之", "一言以蔽之"]
+_LINT_TEMPLATE_WORDS = ["剧本一", "剧本二", "剧本三", "维度一", "维度二", "维度三",
+                        "情况 A", "情况 B", "情况 C", "情况A", "情况B", "情况C"]
 _LINT_REL_TIME = ["今晚", "今天", "明天", "明早", "昨天", "昨晚", "本周", "下周", "周末"]
+# 冒号标签：任意位置出现都算（说人话：/我的看法：/我的判断：…）
+_LINT_COLON_ANY_RE = re.compile(
+    r"(?:我的看法|我的判断|我的观点|我的计划|我的结论|我的分析|说人话|一句话总结|一句话|"
+    r"先说结论|划重点|总结|结论|注意|提醒|原因|答案|问题|建议|目标|看法|判断|核心|重点)\s*[：:]"
+)
+# 行首（含项目符号/编号之后）的短标签，如「• 阻力：」「▍空仓计划：」「一，关键位：」
+_LINT_LINE_PREFIX_RE = re.compile(
+    r"^(?:[•·●○▪▍▸\-*—→]+\s*|"
+    r"(?:[0-9]{1,2}|[一二三四五六七八九十]+)\s*(?:[、)）]|\.\s+|[，,]\s*)|"
+    r"\(?[0-9一二三四五六七八九十]{1,2}\)\s*|"
+    r"[①②③④⑤⑥⑦⑧⑨⑩]\s*)"
+)
+_LINT_QA_RE = re.compile(
+    r"(?m)^\s*(?:[•·\-*]\s*)?(?:(?:问|答)\s*[0-9一二三]?|(?:Q|A)\s*[0-9]?)\s*[：:]"
+)
+# 对读者喊话式的模板问句：句首「大家/你们/兄弟们…」+ 问号
+_LINT_AUDIENCE_Q_RE = re.compile(
+    r"(?:^|[。！？!?\n；;])\s*(?:大家|你们|兄弟们|各位)[^。！？!?\n]{0,40}?[？?]"
+)
+
+
+def _colon_label_in_line(line: str) -> str:
+    """判断一行开头是否为「标签：」式小标题；时间(23:35)/长引导句/带数字的不算。"""
+    s = line.lstrip()
+    if re.match(r"^(?:https?://|www\.)", s):
+        return ""
+    while True:
+        m = _LINT_LINE_PREFIX_RE.match(s)
+        if not m or not m.group(0):
+            break
+        s = s[m.end():].lstrip()
+    m = re.match(r"^([^：:\n]{1,8})\s*[：:]", s)
+    if not m:
+        return ""
+    lab = m.group(1).strip()
+    if not lab or re.search(r"\d", lab) or re.fullmatch(r"[QqAa]\d?", lab):
+        return ""
+    if re.search(r"[，,。！？!?；;、]", lab):
+        return ""
+    return lab + "："
 
 
 def lint_text(text: str) -> dict:
@@ -454,19 +496,26 @@ def lint_text(text: str) -> dict:
     for w in _LINT_REDLINE_WARN:
         if w in text:
             warnings.append(f"疑似红线词：{w}（诱导互动/引流/荐单类）")
-    # 冒号标签 / 冒号小标题（2026-12-23 用户要求：硬性报错）
+    # 模板化 / 框架化写法（2026-12-23 全项目清理：硬性报错）
     colon_labels = []
     for line in text.splitlines():
-        m = re.match(r"^\s*([^\n：:]{1,12})[：:]", line)
-        if m:
-            lab = m.group(1).strip()
-            if lab and not re.fullmatch(r"[0-9:.\-\s]+", lab):
-                colon_labels.append(lab + "：")
-    for m in re.finditer(r"(我的看法|我的判断|我的观点|我的计划|我的结论|说人话|简单来说|一句话|先说结论|划重点|总结|结论|注意|提醒|原因|答案|问题|建议|目标|看法|判断)[：:]", text):
+        lab = _colon_label_in_line(line)
+        if lab:
+            colon_labels.append(lab)
+    for m in _LINT_COLON_ANY_RE.finditer(text):
         colon_labels.append(m.group(0))
     if colon_labels:
         uniq = list(dict.fromkeys(colon_labels))
-        errors.append("冒号标签/冒号小标题：" + "、".join(uniq[:5]) + "（改成自然口语过渡，如「我觉得…」「说白了…」，禁用 xx：式标签）")
+        errors.append("冒号标签/冒号小标题：" + "、".join(uniq[:5]) +
+                      "（行首/项目符号/编号后的「xx：」也算；改成自然口语过渡，如「我觉得…」「说白了…」，禁用 xx：式标签）")
+    if _LINT_QA_RE.search(text) or any(w in text for w in ("三问三答", "自问自答", "一问一答")):
+        errors.append("问答体/自问自答（问：…答：… / Q：…A：… / 三问三答）：改成自然叙述，禁用问答体")
+    if _LINT_AUDIENCE_Q_RE.search(text):
+        errors.append("模板化喊话问句（大家/你们…？）：别再用「大家觉得…还是…？」「你们觉得…吗？」这类固定句式；"
+                      "想提问就针对本条具体问、换着问法，最近 2 条问过就先不问，不想问自然收住")
+    for w in _LINT_TEMPLATE_WORDS:
+        if w in text:
+            warnings.append(f"框架式标签：{w}（论文式分点/编号，改成自然叙述）")
     if "@" in text:
         warnings.append(f"含 @ ×{text.count('@')}：不 @ 无关账号；只有活动说明明确要求才 @")
     urls = re.findall(r"https?://\S+", text)
@@ -478,6 +527,9 @@ def lint_text(text: str) -> dict:
     for w in _LINT_AIFLAVOR:
         if w in text:
             warnings.append(f"AI 味/套话词：{w}")
+    dash_n = text.count("——")
+    if dash_n >= 4:
+        warnings.append(f"破折号（——）×{dash_n}：偏多，读起来像 AI 腔；换成逗号或句号")
     if "▍" in text:
         infos.append("含 ▍：A2 可用；别叠加「剧本一」式标签/等长对称段")
     rel_hits = [w for w in _LINT_REL_TIME if w in text]
@@ -485,9 +537,9 @@ def lint_text(text: str) -> dict:
         infos.append("含相对时间词：" + "、".join(rel_hits) + "（鼓励多用、更像真人；发布当天有效，跨天/改期核对指错的词）")
     wo = text.count("我")
     if text and wo == 0:
-        warnings.append("全文没有「我」：加第一人称 / 我的看法")
-    elif any(k in text for k in ("我的看法", "我判断", "我看", "我的计划")):
-        infos.append("含观点/计划词（我的看法 / 我判断 / 我看 / 我的计划）")
+        warnings.append("全文没有「我」：加第一人称的判断/计划")
+    elif re.search(r"我(?:觉得|看|判断|认为|计划|不追|不接|空仓|等)", text):
+        infos.append("含第一人称观点/计划（我…）")
     if "空仓" in text:
         infos.append("含「空仓」字样（可选；写了要带止损）")
     stats = {

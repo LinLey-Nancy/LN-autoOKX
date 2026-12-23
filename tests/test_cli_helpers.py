@@ -72,6 +72,52 @@ class TestLint(unittest.TestCase):
         self.assertIn("私信我", w)
         self.assertNotIn("全文没有「我」", w)
 
+    def test_colon_labels_are_errors(self):
+        for bad in (
+            "我的看法：这波要跌。",
+            "说人话：就是没人接。",
+            "• 阻力：47,200",
+            "▍空仓计划：回踩再试",
+            "一，关键位：46,000",
+            "• ETH：1,500",
+        ):
+            text = bad + "\n$BTC\n⚠️ 个人观点，不构成投资建议，盈亏自负。"
+            if "我" not in bad:
+                text = "我不追。\n" + text
+            res = cli.lint_text(text)
+            self.assertTrue(any("冒号标签" in e for e in res["errors"]), bad)
+
+    def test_times_and_normal_colons_pass(self):
+        text = ("刚才 23:35 看了一眼：BTC 47,409，量比前一天少了 12%。\n"
+                "今晚美盘 22:30 才开，先等它放量。\n"
+                "12 月 22 日消息：美国通胀数据周三公布。\n"
+                "接下来我盯三个东西：日元、10 年期美债和 12-25 期权。\n"
+                "$BTC\n⚠️ 个人观点，不构成投资建议，盈亏自负。")
+        res = cli.lint_text(text)
+        self.assertFalse(any("冒号标签" in e for e in res["errors"]), res["errors"])
+
+    def test_qa_and_template_question_errors(self):
+        qa = "问：现在在哪？\n答：46,450。\n$BTC\n⚠️ 个人观点，不构成投资建议，盈亏自负。"
+        res = cli.lint_text(qa)
+        self.assertTrue(any("问答体" in e for e in res["errors"]))
+        tq = "我觉得还会跌。大家觉得这波是反弹还是反转？\n$BTC\n⚠️ 个人观点，不构成投资建议，盈亏自负。"
+        res = cli.lint_text(tq)
+        self.assertTrue(any("模板化喊话问句" in e for e in res["errors"]))
+        res = cli.lint_text("我觉得还会跌。这波是反弹还是反转？\n$BTC\n⚠️ 个人观点，不构成投资建议，盈亏自负。")
+        self.assertFalse(any("模板化喊话问句" in e for e in res["errors"]))
+
+    def test_all_drafts_pass_lint(self):
+        from pathlib import Path
+        root = Path(__file__).resolve().parent.parent
+        drafts = sorted(p for p in (root / "drafts").glob("*.md") if "plan" not in p.name)
+        self.assertTrue(drafts)
+        bad = {}
+        for p in drafts:
+            res = cli.lint_text(p.read_text(encoding="utf-8"))
+            if res["errors"]:
+                bad[p.name] = res["errors"]
+        self.assertEqual(bad, {}, f"草稿里还有模板化/违规内容：{bad}")
+
 
 class TestPublishHelpers(unittest.TestCase):
     def test_publish_content_id(self):
