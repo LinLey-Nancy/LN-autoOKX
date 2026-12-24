@@ -454,6 +454,19 @@ def lint_text(text: str) -> dict:
     for w in _LINT_REDLINE_WARN:
         if w in text:
             warnings.append(f"疑似红线词：{w}（诱导互动/引流/荐单类）")
+    # 冒号标签 / 冒号小标题（2026-12-23 用户要求：硬性报错）
+    colon_labels = []
+    for line in text.splitlines():
+        m = re.match(r"^\s*([^\n：:]{1,12})[：:]", line)
+        if m:
+            lab = m.group(1).strip()
+            if lab and not re.fullmatch(r"[0-9:.\-\s]+", lab):
+                colon_labels.append(lab + "：")
+    for m in re.finditer(r"(我的看法|我的判断|我的观点|我的计划|我的结论|说人话|简单来说|一句话|先说结论|划重点|总结|结论|注意|提醒|原因|答案|问题|建议|目标|看法|判断)[：:]", text):
+        colon_labels.append(m.group(0))
+    if colon_labels:
+        uniq = list(dict.fromkeys(colon_labels))
+        errors.append("冒号标签/冒号小标题：" + "、".join(uniq[:5]) + "（改成自然口语过渡，如「我觉得…」「说白了…」，禁用 xx：式标签）")
     if "@" in text:
         warnings.append(f"含 @ ×{text.count('@')}：不 @ 无关账号；只有活动说明明确要求才 @")
     urls = re.findall(r"https?://\S+", text)
