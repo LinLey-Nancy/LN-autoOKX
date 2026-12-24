@@ -259,7 +259,7 @@ class TelegramClient:
             poll_timeout = 0
         payload: Dict[str, Any] = {
             "timeout": poll_timeout,
-            "allowed_updates": ["message"],
+            "allowed_updates": ["message", "callback_query"],
         }
         if offset is not None:
             try:
@@ -275,12 +275,49 @@ class TelegramClient:
         )
         return result if isinstance(result, list) else []
 
+    def answer_callback_query(
+        self,
+        callback_query_id: Any,
+        text: Optional[str] = None,
+        show_alert: bool = False,
+    ) -> bool:
+        """回应 inline 按钮回调（停止 Telegram 按钮转圈）；失败不抛异常。"""
+        payload: Dict[str, Any] = {"callback_query_id": str(callback_query_id or "")}
+        if text:
+            payload["text"] = str(text)
+        if show_alert:
+            payload["show_alert"] = True
+        try:
+            self._call("answerCallbackQuery", payload, timeout=10.0)
+            return True
+        except Exception:  # noqa: BLE001
+            return False
+
+    def edit_message_reply_markup(
+        self,
+        chat_id: Any,
+        message_id: Any,
+        reply_markup: Optional[Mapping[str, Any]] = None,
+    ) -> bool:
+        """移除/替换消息的 inline 按钮（失败不抛异常）。"""
+        payload: Dict[str, Any] = {
+            "chat_id": str(chat_id),
+            "message_id": int(message_id),
+            "reply_markup": dict(reply_markup) if reply_markup is not None else {"inline_keyboard": []},
+        }
+        try:
+            self._call("editMessageReplyMarkup", payload, timeout=10.0)
+            return True
+        except Exception:  # noqa: BLE001
+            return False
+
     def send_message(
         self,
         text: str,
         chat_id: Optional[str] = None,
         disable_notification: bool = False,
         reply_markup: Optional[Mapping[str, Any]] = None,
+        parse_mode: Optional[str] = None,
         retries: int = 2,
     ) -> Dict[str, Any]:
         """发送消息；超过 4000 字符按段落自动分片。返回最后一片的 API 结果。"""
@@ -301,6 +338,8 @@ class TelegramClient:
                 "text": chunk,
                 "disable_notification": bool(disable_notification),
             }
+            if parse_mode:
+                payload["parse_mode"] = str(parse_mode)
             if reply_markup is not None and idx == 0:
                 payload["reply_markup"] = dict(reply_markup)
             last_result = self._call_with_retries("sendMessage", payload, retries=retries)

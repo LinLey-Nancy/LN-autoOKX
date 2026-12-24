@@ -16,6 +16,10 @@ _research/style/*
 c4h_*.json
 t_*.json
 
+# 自动化运行数据（SQLite 状态库 + WAL、日志，不入库）
+data/
+logs/
+
 # 环境与编辑器
 .env
 .env.*

@@ -38,6 +38,7 @@ from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple
 
 from orbit import api as orbit_api
 
+from . import capture as capture_mod
 from . import db as dbmod
 from . import health as health_mod
 from . import media as media_mod
@@ -541,7 +542,7 @@ def _alert(
     try:
         return dbmod.enqueue_alert(
             conn, dedupe_key, level=level, title=title, body=body,
-            channel="dashboard", now=now_s,
+            channel="telegram", now=now_s,
         )
     except Exception:  # noqa: BLE001
         return None
@@ -572,29 +573,11 @@ def _read_int_setting(conn: sqlite3.Connection, key: str, default: int) -> int:
 
 
 def _maybe_stop_harness_chrome(config: Config, *, enabled: bool = True) -> None:
-    """best-effort 关闭 Agent Chrome（仅本机脚本存在且非注入 runner 时执行）。"""
+    """best-effort 关闭 Agent Chrome（复用 capture.stop_chrome，尊重自动关闭配置）。"""
     if not enabled:
         return
     try:
-        home = Path.home()
-        sh = home / ".local" / "bin" / "browser-harness-chrome-stop"
-        if sh.is_file():
-            subprocess.run(
-                ["bash", str(sh)],
-                cwd=str(config.root_dir),
-                capture_output=True,
-                timeout=10,
-            )
-            return
-        cmd_file = home / ".local" / "bin" / "browser-harness-chrome-stop.cmd"
-        if cmd_file.is_file():
-            subprocess.run(
-                [str(cmd_file)],
-                cwd=str(config.root_dir),
-                capture_output=True,
-                timeout=10,
-                shell=True,
-            )
+        capture_mod.stop_chrome(config)
     except Exception:  # noqa: BLE001
         pass
 
@@ -616,14 +599,26 @@ def publish_post(
     now: Any = None,
     close_chrome: bool = True,
     timeout: float = DEFAULT_TIMEOUT_SEC,
+    chrome_checker: Optional[Callable[..., Any]] = None,
+    chrome_starter: Optional[Callable[..., Any]] = None,
+    chrome_stopper: Optional[Callable[..., Any]] = None,
 ) -> Dict[str, Any]:
-    """执行一条 ready 帖子的安全发布流程，返回结构化结果。"""
+    """执行一条 ready 帖子的安全发布流程，返回结构化结果。
+
+    真实发布（未注入 runner / health_checker）时，会在登录态检查前确保
+    Agent Chrome（CDP）可用：不可用则自动启动；无论后续成功或被拦截，
+    本次流程结束都会 best-effort 关闭 Chrome（可用 chrome_checker /
+    chrome_starter / chrome_stopper 注入离线测试）。
+    """
     started_iso = now_iso(getattr(config, "tz", None))
     started_mono = time.monotonic()
     now_dt = _now_dt(now, config)
     now_s = _iso(now_dt, config)
     checks: List[Dict[str, Any]] = []
     alerts_created = 0
+    chrome_used = False
+    attempted = False
+    chrome_closed = False
 
     try:
         pid = int(post_id)
@@ -643,6 +638,22 @@ def publish_post(
         except Exception:  # noqa: BLE001
             pass
 
+    def _close_chrome_once() -> None:
+        """本次流程使用过/尝试过 Chrome 时，best-effort 关闭一次（幂等，所有出口都会调用）。"""
+        nonlocal chrome_closed
+        if chrome_closed:
+            return
+        if not close_chrome or not (attempted or chrome_used):
+            return
+        chrome_closed = True
+        if chrome_stopper is not None:
+            try:
+                capture_mod._call_hook(chrome_stopper, config)
+            except Exception:  # noqa: BLE001
+                pass
+        elif runner is None:
+            _maybe_stop_harness_chrome(config, enabled=close_chrome)
+
     def _finish(status: str, ok: bool, reason: Optional[str], errors: List[str], **extra: Any) -> Dict[str, Any]:
         out: Dict[str, Any] = {
             "status": status,
@@ -660,6 +671,7 @@ def publish_post(
         if status == "published":
             summary = f"发布成功 content_id={out.get('content_id') or '-'}"
         _record_step(step_status, summary, "; ".join(errors) if errors else None)
+        _close_chrome_once()
         return out
 
     def _check(name: str, ok: bool, detail: str) -> bool:
@@ -754,6 +766,32 @@ def publish_post(
         _check("images", True, "无配图")
 
     # --- 门禁 7：登录态检查 -----------------------------------------------
+    # 登录态检查（orbit whoami）与后续 dry-run / 发布都依赖 Agent Chrome（CDP 9333）。
+    # 自动截图后 Chrome 可能已被关闭，这里在真实发布流程里先确保 Chrome 可用
+    # （不可用则自动启动，并复用 capture 的 checker/starter/stopper 钩子便于离线测试）。
+    ensure_needed = chrome_checker is not None or (runner is None and health_checker is None)
+    if ensure_needed:
+        chrome_used = True
+        try:
+            chrome_ok, chrome_err = capture_mod.ensure_chrome(
+                config, runner=None,
+                chrome_checker=chrome_checker, chrome_starter=chrome_starter,
+            )
+        except Exception as e:  # noqa: BLE001
+            chrome_ok, chrome_err = False, f"{type(e).__name__}: {e}"
+        if not _check(
+            "chrome_cdp", chrome_ok,
+            chrome_err or ("CDP 可用" if chrome_ok else "CDP 不可达"),
+        ):
+            return _block(
+                "chrome_unavailable",
+                f"Agent Chrome 未就绪，无法发帖：{chrome_err or 'CDP 不可达'}（帖子保持 ready）",
+                persist_error=True,
+                alert_key=f"publish_chrome_unavailable:{pid}",
+                alert_title=f"发布前 Chrome 未就绪：post #{pid}（保持 ready）",
+                alert_level="error",
+                post_status="ready",
+            )
     login = _run_login_check(config, health_checker, conn=conn)
     if not _check("login", login["ok"], login["detail"]):
         reason = "login_invalid" if (login.get("token_invalid_805") or login.get("logged_in") is False) else "cannot_post"
@@ -784,7 +822,6 @@ def publish_post(
         _check("topic", True, "无话题")
 
     # --- 门禁 9：dry-run 校验 activityKey ---------------------------------
-    attempted = False
     tmp_dir_obj: Optional[tempfile.TemporaryDirectory] = None
     try:
         tmp_dir_obj = tempfile.TemporaryDirectory(prefix="orbit_publish_")
@@ -978,8 +1015,7 @@ def publish_post(
                 tmp_dir_obj.cleanup()
             except Exception:  # noqa: BLE001
                 pass
-        if attempted and runner is None and close_chrome:
-            _maybe_stop_harness_chrome(config, enabled=close_chrome)
+        _close_chrome_once()
 
 
 __all__ = [

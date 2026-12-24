@@ -15,6 +15,7 @@ from unittest.mock import patch
 
 from automation import db as dbmod
 from automation import digest as digest_mod
+from automation import health as health_mod
 from automation import media as media_mod
 from automation import publisher as publisher_mod
 from automation import replies as replies_mod
@@ -534,6 +535,42 @@ class TestPublisher(unittest.TestCase):
             row = conn.execute("SELECT status FROM posts WHERE id=?", (pid,)).fetchone()
             self.assertEqual(row["status"], "ready")
 
+    def test_publish_ensures_chrome_and_closes_after(self):
+        # Chrome 可用：正常发布，结束后调用 stopper 关闭
+        with temp_env() as (root, cfg, conn):
+            self._auto_settings(conn)
+            pid = self._ready_post(conn)
+            stopped = []
+            res = publisher_mod.publish_post(
+                conn, cfg, pid, runner=FakeRunner(), api_client=FakeApi(),
+                health_checker=good_health_checker, readback_delay_sec=0, now=NOW,
+                chrome_checker=lambda c: True,
+                chrome_stopper=lambda c: stopped.append(1),
+            )
+            self.assertEqual(res["status"], "published")
+            self.assertEqual(stopped, [1])
+            self.assertTrue(
+                any(c.get("name") == "chrome_cdp" and c.get("ok") for c in res["checks"])
+            )
+
+            # Chrome 不可用（未提供 starter）：拦截在 chrome_unavailable，保留 ready，仍关闭
+            pid2 = self._ready_post(conn)
+            stopped2 = []
+            runner2 = FakeRunner()
+            later = "2026-12-25T11:00:00+08:00"
+            res2 = publisher_mod.publish_post(
+                conn, cfg, pid2, runner=runner2, api_client=FakeApi(),
+                health_checker=good_health_checker, readback_delay_sec=0, now=later,
+                chrome_checker=lambda c: False,
+                chrome_stopper=lambda c: stopped2.append(1),
+            )
+            self.assertEqual(res2["status"], "blocked")
+            self.assertEqual(res2["reason"], "chrome_unavailable")
+            self.assertEqual(runner2.calls, [])
+            self.assertEqual(stopped2, [1])
+            row = conn.execute("SELECT status FROM posts WHERE id=?", (pid2,)).fetchone()
+            self.assertEqual(row["status"], "ready")
+
     def test_gate_dry_run_activity_key_empty(self):
         with temp_env() as (root, cfg, conn):
             self._auto_settings(conn)
@@ -752,15 +789,24 @@ class TestReplies(unittest.TestCase):
                 ],
                 text_responses=["ETH 我还在等 1,500 附近的反应，暂时不追高。"],
             )
+            class FakeNotifyClient:
+                def __init__(self):
+                    self.sent = []
+
+                def send_message(self, text, **kwargs):
+                    self.sent.append((text, kwargs))
+                    return {"message_id": 1}
+
+            notify = FakeNotifyClient()
             res = replies_mod.classify_and_queue_comments(
-                conn, cfg, llm, limit=20, now=NOW,
+                conn, cfg, llm, limit=20, now=NOW, notify_client=notify,
             )
             self.assertEqual(res["status"], "ok")
             self.assertEqual(res["processed"], 5)
             self.assertEqual(res["ignored"], 2)
             self.assertEqual(res["needs_human"], 3)  # correction + risk + normal(关闭自动回复)
             self.assertEqual(res["queued"], 0)
-            self.assertEqual(res["alerts_created"], 2)
+            self.assertEqual(res["alerts_created"], 0)  # 评论告警统一并入新评论汇总消息
             # abuse/spam 走规则预筛，不调用 LLM；correction/risk/normal 各 1 次分类 + normal 1 次草稿
             self.assertEqual(len([c for c in llm.calls if c["method"] == "generate_json"]), 3)
             self.assertEqual(len([c for c in llm.calls if c["method"] == "generate_text"]), 1)
@@ -781,11 +827,20 @@ class TestReplies(unittest.TestCase):
             self.assertIn("ETH", rows["c_norm"]["reply_text"])
             self.assertIsNone(rows["c_norm"]["planned_reply_at"])
 
-            alerts = conn.execute("SELECT * FROM alerts ORDER BY id").fetchall()
-            self.assertEqual(len(alerts), 2)
-            levels = {a["dedupe_key"].split(":")[0]: a["level"] for a in alerts}
-            self.assertEqual(levels.get("comment_correction"), "warn")
-            self.assertEqual(levels.get("comment_risk"), "error")
+            # 非 abuse/spam 的 3 条评论合并成一条 TG 消息（分块 + 每评论 3 个按钮）
+            self.assertEqual(len(notify.sent), 1)
+            text, kwargs = notify.sent[0]
+            self.assertIn("新评论（3 条）", text)
+            for cid in ("c_corr", "c_risk", "c_norm"):
+                self.assertIn(cid, text)
+            self.assertNotIn("c_abuse", text)
+            self.assertNotIn("c_spam", text)
+            kb = kwargs["reply_markup"]["inline_keyboard"]
+            self.assertEqual(len(kb), 3)
+            self.assertEqual([b["text"].split()[1] for b in kb[0]], ["AI回复", "忽略", "评论"])
+            self.assertEqual(kb[0][0]["callback_data"], f"cmt:ai:{rows['c_corr']['id']}")
+            self.assertEqual(kb[0][1]["callback_data"], f"cmt:ignore:{rows['c_corr']['id']}")
+            self.assertEqual(kb[0][2]["callback_data"], f"cmt:reply:{rows['c_corr']['id']}")
 
     def test_auto_reply_enabled_queues_with_random_delay(self):
         with temp_env() as (root, cfg, conn):
@@ -932,7 +987,8 @@ class TestReplies(unittest.TestCase):
             res = replies_mod.classify_and_queue_comments(conn, cfg, None, now=NOW)
             self.assertEqual(res["processed"], 2)
             self.assertEqual(res["needs_human"], 2)
-            self.assertEqual(res["alerts_created"], 2)
+            self.assertEqual(res["alerts_created"], 0)
+            self.assertEqual(res["notify"]["status"], "skipped")  # 未配置 TG，安全跳过
 
 
 # ===========================================================================
@@ -1134,7 +1190,7 @@ class TestScheduler(unittest.TestCase):
         return fn
 
     def _all_steps(self, calls, *, include_tg=False):
-        tasks = ["health", "collect", "metrics", "plan", "prepare", "publish", "replies", "digest"]
+        tasks = ["health", "collect", "metrics", "comments_sync", "plan", "prepare", "publish", "replies", "digest"]
         if include_tg:
             tasks.append("tg")
         return {task: self._recorder(calls, task) for task in tasks}
@@ -1351,9 +1407,172 @@ class TestScheduler(unittest.TestCase):
         with temp_env(env={"TG_BOT_TOKEN": "123:abc", "TG_CHAT_ID": "456"}) as (root, cfg, conn):
             calls = []
             steps = self._all_steps(calls, include_tg=True)
-            res = scheduler_mod.tick(conn, cfg, now=self.MORNING, llm=object(), steps=steps)
+            res = scheduler_mod.tick(
+                conn, cfg, now=self.MORNING, llm=object(), steps=steps,
+                morning_fn=self._recorder(calls, "morning"),
+            )
             self.assertIn("tg", res["executed"])
             self.assertEqual(res["results"]["tg"]["task"], "tg")
+
+    def test_tick_morning_report_with_plan_and_login_alert(self):
+        with temp_env(env={"TG_BOT_TOKEN": "123:abc", "TG_CHAT_ID": "456"}) as (root, cfg, conn):
+            now_s = "2026-12-25T08:00:00+08:00"
+            self._seed_last_runs_now(conn, now_s)
+            insert_post(
+                conn, post_date="2026-12-25", status="planned",
+                target_at="2026-12-25T09:30:00+08:00", summary="早盘盘面",
+            )
+            insert_post(
+                conn, post_date="2026-12-25", status="ready",
+                target_at="2026-12-25T10:30:00+08:00", summary="数据解读帖",
+            )
+            insert_post(
+                conn, post_date="2026-12-25", status="reviewed",
+                target_at="2026-12-25T11:40:00+08:00", summary="仍在审稿",
+            )
+            calls = []
+            steps = self._all_steps(calls, include_tg=True)
+            bad_login = lambda cfg_: {
+                "name": "orbit_login", "status": "error",
+                "detail": "未登录 OKX（805 Token verification failed）",
+                "raw": {"logged_in": False, "token_invalid_805": True, "can_post": None},
+            }
+            res = scheduler_mod.tick(
+                conn, cfg, now=now_s, llm=object(), steps=steps,
+                chrome_checker=lambda c: True,
+                login_checker=bad_login,
+            )
+            self.assertIn("morning", res["executed"])
+            self.assertFalse(res["results"]["morning"]["login_ok"])
+            self.assertTrue(res["results"]["morning"]["alert_id"])
+            self.assertTrue(res["results"]["morning"]["login_alert_id"])
+            self.assertEqual(dbmod.get_setting(conn, "last_run_morning"), now_s)
+
+            report = conn.execute(
+                "SELECT * FROM alerts WHERE dedupe_key = ? ORDER BY id DESC LIMIT 1",
+                ("morning_report:2026-12-25",),
+            ).fetchone()
+            self.assertIsNotNone(report)
+            self.assertEqual(report["title"], "今日发帖安排 2026-12-25")
+            self.assertIn("[planned] 09:30 · 早盘盘面", report["body"])
+            self.assertIn("[ready] 10:30 · 数据解读帖", report["body"])
+            self.assertIn("[reviewed] 11:40 · 仍在审稿", report["body"])
+            self.assertIn("登录态：❌", report["body"])
+            self.assertEqual(report["channel"], "telegram")
+
+            login_alert = conn.execute(
+                "SELECT * FROM alerts WHERE dedupe_key = ? ORDER BY id DESC LIMIT 1",
+                ("login_probe_failed:2026-12-25",),
+            ).fetchone()
+            self.assertIsNotNone(login_alert)
+            self.assertEqual(login_alert["level"], "error")
+            self.assertIn("登录态失效", login_alert["title"])
+
+            # 当天 08:05 再 tick：不重复推送
+            self._seed_last_runs_now(conn, "2026-12-25T08:05:00+08:00")
+            calls2 = []
+            res2 = scheduler_mod.tick(
+                conn, cfg, now="2026-12-25T08:05:00+08:00", llm=object(),
+                steps=self._all_steps(calls2, include_tg=True),
+                chrome_checker=lambda c: True,
+                login_checker=bad_login,
+            )
+            self.assertNotIn("morning", res2["executed"])
+            self.assertEqual(res2["skipped"].get("morning"), "already_ran_today")
+            cnt = conn.execute(
+                "SELECT COUNT(*) FROM alerts WHERE dedupe_key = ?",
+                ("morning_report:2026-12-25",),
+            ).fetchone()[0]
+            self.assertEqual(cnt, 1)
+
+            # 08:00 之前不推送
+            with temp_env(env={"TG_BOT_TOKEN": "123:abc", "TG_CHAT_ID": "456"}) as (r3, cfg3, conn3):
+                self._seed_last_runs_now(conn3, "2026-12-25T07:50:00+08:00")
+                res3 = scheduler_mod.tick(
+                    conn3, cfg3, now="2026-12-25T07:50:00+08:00", llm=object(),
+                    steps=self._all_steps([], include_tg=True),
+                )
+                self.assertNotIn("morning", res3["executed"])
+                self.assertEqual(res3["skipped"].get("morning"), "before_08:00")
+
+    def test_tick_morning_report_login_ok_has_no_login_alert(self):
+        with temp_env(env={"TG_BOT_TOKEN": "123:abc", "TG_CHAT_ID": "456"}) as (root, cfg, conn):
+            now_s = "2026-12-25T08:00:00+08:00"
+            self._seed_last_runs_now(conn, now_s)
+            res = scheduler_mod.tick(
+                conn, cfg, now=now_s, llm=object(),
+                steps=self._all_steps([], include_tg=True),
+                chrome_checker=lambda c: True,
+                login_checker=lambda c: GOOD_HEALTH,
+            )
+            self.assertIn("morning", res["executed"])
+            self.assertTrue(res["results"]["morning"]["login_ok"])
+            report = conn.execute(
+                "SELECT * FROM alerts WHERE dedupe_key = ? ORDER BY id DESC LIMIT 1",
+                ("morning_report:2026-12-25",),
+            ).fetchone()
+            self.assertIn("登录态：✅ 正常", report["body"])
+            cnt = conn.execute(
+                "SELECT COUNT(*) FROM alerts WHERE dedupe_key = ?",
+                ("login_probe_failed:2026-12-25",),
+            ).fetchone()[0]
+            self.assertEqual(cnt, 0)
+
+    def test_login_probe_starts_and_stops_chrome(self):
+        with temp_env() as (root, cfg, conn):
+            state = {"ok": False}
+            started, stopped = [], []
+
+            def checker(c):
+                return state["ok"]
+
+            def starter(c):
+                started.append(1)
+                state["ok"] = True
+
+            probe = health_mod.probe_login_state(
+                conn, cfg,
+                chrome_checker=checker,
+                chrome_starter=starter,
+                chrome_stopper=lambda c: stopped.append(1),
+                login_checker=lambda c: GOOD_HEALTH,
+            )
+            self.assertTrue(probe["login_ok"])
+            self.assertTrue(probe["chrome_started"])
+            self.assertEqual(started, [1])
+            self.assertEqual(stopped, [1])
+            row = conn.execute(
+                "SELECT * FROM system_health WHERE check_name='orbit_login_probe' ORDER BY id DESC LIMIT 1"
+            ).fetchone()
+            self.assertIsNotNone(row)
+            self.assertEqual(row["status"], "ok")
+
+    def test_tick_comment_sync_and_replies_for_new_comment(self):
+        with temp_env() as (root, cfg, conn):
+            self._seed_last_runs_now(conn, self.MORNING)
+            insert_post(
+                conn, post_date="2026-12-25", status="published",
+                actual_at="2026-12-25T09:45:00+08:00", content_id="c-due",
+                final_text="已发布帖子正文",
+            )
+            conn.execute(
+                "INSERT INTO comments(content_id, comment_id, author_name, text, comment_time, "
+                "classification, action, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?)",
+                ("c-due", "cmt-new", "读者", "不错", "2026-12-25T09:55:00+08:00",
+                 "unclassified", "new", "2026-12-25T09:55:00+08:00", "2026-12-25T09:55:00+08:00"),
+            )
+            conn.commit()
+            calls = []
+            res = scheduler_mod.tick(
+                conn, cfg, now=self.MORNING, llm=object(), steps=self._all_steps(calls)
+            )
+            self.assertIn("comments_sync", res["executed"])
+            # 虽然有 10 分钟间隔，但有新的未分类评论 → replies 立刻跑
+            self.assertIn("replies", res["executed"])
+            self.assertEqual(
+                [c["task"] for c in calls if c["task"] in ("comments_sync", "replies")],
+                ["comments_sync", "replies"],
+            )
 
     def test_run_loop_single_iteration(self):
         with tempfile.TemporaryDirectory() as td:

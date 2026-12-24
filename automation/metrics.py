@@ -27,6 +27,20 @@ SNAPSHOT_SCHEDULE: Tuple[Tuple[str, int], ...] = (
 )
 AUTO_SNAPSHOT_LABELS = tuple(label for label, _ in SNAPSHOT_SCHEDULE)
 
+# 评论独立同步节奏：发帖后 10m / 20m / 1h / 2h / 5h / 8h / 24h 各扫一次（最多 24 小时）
+STEP_COMMENTS_SYNC = "comments_sync"
+COMMENT_SYNC_SCHEDULE: Tuple[Tuple[str, int], ...] = (
+    ("10m", 10 * 60),
+    ("20m", 20 * 60),
+    ("1h", 60 * 60),
+    ("2h", 2 * 60 * 60),
+    ("5h", 5 * 60 * 60),
+    ("8h", 8 * 60 * 60),
+    ("24h", 24 * 60 * 60),
+)
+# 24h 档留 1 小时宽限，避免 2 分钟 tick 抖动错过最后一次扫描
+COMMENT_SYNC_MAX_AGE_SEC = 24 * 60 * 60 + 3600
+
 
 # ---------------------------------------------------------------------------
 # 快照到期判定
@@ -355,6 +369,109 @@ def _post_time(row: sqlite3.Row) -> Any:
     return None
 
 
+def pick_due_comment_sync_label(
+    published_at: Any,
+    now: Any = None,
+    existing_labels: Iterable[str] = (),
+    *,
+    tz_name: str = "Asia/Shanghai",
+) -> Optional[str]:
+    """返回到期且尚未同步过的评论扫描档位（10m/20m/1h/2h/5h/8h/24h），无则 None。
+
+    只取当前已到达的最大档位；超过 24h 档（+1h 宽限）后不再抓评论。
+    """
+    pub_dt = parse_datetime(published_at, tz_name)
+    if pub_dt is None:
+        return None
+    now_dt = _now_dt(now, tz_name)
+    elapsed = (now_dt - pub_dt).total_seconds()
+    if elapsed < 0 or elapsed > COMMENT_SYNC_MAX_AGE_SEC:
+        return None
+    reached = [label for label, offset in COMMENT_SYNC_SCHEDULE if elapsed >= offset]
+    if not reached:
+        return None
+    latest = reached[-1]
+    if latest in {str(x) for x in existing_labels}:
+        return None
+    return latest
+
+
+def run_comment_sync(
+    conn: sqlite3.Connection,
+    config: Optional[Config] = None,
+    *,
+    api_client: Any = None,
+    now: Any = None,
+    limit: Optional[int] = None,
+) -> Dict[str, Any]:
+    """按 10m/20m/1h/2h/5h/8h/24h 档位独立同步已发帖评论（只读；最多 24 小时）。"""
+    client = api_client or api
+    tz_name = config.tz if config is not None else "Asia/Shanghai"
+    now_dt = _now_dt(now, tz_name)
+    now_s = to_iso(now_dt, tz_name)
+    started_iso = now_iso(tz_name)
+    stats: Dict[str, Any] = {
+        "status": "ok",
+        "posts_checked": 0,
+        "synced": 0,
+        "comments_seen": 0,
+        "comments_added": 0,
+        "labels": {},
+        "errors": [],
+    }
+    rows = conn.execute(
+        "SELECT * FROM posts WHERE status = 'published' AND content_id IS NOT NULL "
+        "AND TRIM(content_id) != '' "
+        "ORDER BY COALESCE(actual_at, post_date, created_at) DESC, id DESC"
+    ).fetchall()
+    for row in rows:
+        content_id = str(row["content_id"])
+        existing = dbmod.get_comment_sync_labels(conn, content_id)
+        label = pick_due_comment_sync_label(
+            _post_time(row), now_dt, existing, tz_name=tz_name
+        )
+        if label is None:
+            continue
+        stats["posts_checked"] += 1
+        try:
+            cstats = sync_comments(
+                conn,
+                content_id,
+                api_client=client,
+                now=now_s,
+                tz_name=tz_name,
+                post_id=int(row["id"]),
+            )
+        except Exception as e:  # noqa: BLE001
+            stats["errors"].append(f"{content_id} comments: {e}")
+            continue
+        dbmod.add_comment_sync(conn, content_id, label, synced_at=now_s, tz_name=tz_name)
+        stats["synced"] += 1
+        stats["comments_seen"] += int(cstats.get("seen") or 0)
+        stats["comments_added"] += int(cstats.get("added") or 0)
+        stats["labels"][label] = stats["labels"].get(label, 0) + 1
+        if limit is not None and limit > 0 and stats["synced"] >= int(limit):
+            break
+    if stats["errors"]:
+        stats["status"] = "warn" if stats["synced"] > 0 else "error"
+    try:
+        dbmod.record_step_run(
+            conn,
+            STEP_COMMENTS_SYNC,
+            started_at=started_iso,
+            finished_at=now_iso(tz_name),
+            status=stats["status"],
+            summary=(
+                f"评论同步 {stats['synced']} 帖（档位 {stats['labels']}），"
+                f"见 {stats['comments_seen']} 新增 {stats['comments_added']}"
+            ),
+            error_text="; ".join(stats["errors"]) if stats["errors"] else None,
+        )
+    except Exception:  # noqa: BLE001
+        pass
+    return stats
+
+
 def _update_post_metrics_state(
     conn: sqlite3.Connection,
     post_id: int,
@@ -473,7 +590,7 @@ def run_metrics(
                 level="error",
                 title=f"帖子审核被拒：{content_id}",
                 body=f"reviewState=3（post_id={post_id}）",
-                channel="dashboard",
+                channel="telegram",
                 now=now_s,
             )
             if alert_id is not None:
@@ -488,7 +605,7 @@ def run_metrics(
                     f"topic_alive 1→0（topic_id={row['topic_id']}，"
                     f"topic_title={row['topic_title'] or ''}）"
                 ),
-                channel="dashboard",
+                channel="telegram",
                 now=now_s,
             )
             if alert_id is not None:

@@ -6,6 +6,7 @@
 2. Agent Chrome CDP（GET <cdp_url>/json/version，短超时，不抛异常）
 3. 登录态（只读子进程调用 python -m orbit whoami，解析输出）
 4. 最近已发帖是否有 review_state=3 或 topic_alive=0
+5. probe_login_state：每日早报用的主动登录态巡检（必要时启动 Agent Chrome）
 """
 
 from __future__ import annotations
@@ -17,7 +18,7 @@ import sqlite3
 import subprocess
 import sys
 import urllib.request
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Mapping, Optional
 
 from orbit import api
 
@@ -229,6 +230,117 @@ def check_login(
         "detail": "已登录，但未解析到可发帖结论（whoami 可能查询失败）",
         "raw": raw,
     }
+
+
+def probe_login_state(
+    conn: Optional[sqlite3.Connection],
+    config: Config,
+    *,
+    chrome_checker: Optional[Callable[..., Any]] = None,
+    chrome_starter: Optional[Callable[..., Any]] = None,
+    chrome_stopper: Optional[Callable[..., Any]] = None,
+    login_checker: Optional[Callable[..., Any]] = None,
+    timeout: float = 60.0,
+) -> Dict[str, Any]:
+    """主动巡检 OKX 登录态：必要时启动 Agent Chrome，巡检后关闭自己启动的 Chrome。
+
+    用于每日早报里的登录态检查，避免用户每天手动 /health 才发现登录失效。
+    返回 {status, login_ok, logged_in, chrome_ok, chrome_started, detail}：
+    - login_ok=True：已登录且可发帖；
+    - login_ok=False：明确未登录 / token 失效 / 被门禁拦截；
+    - login_ok=None：Agent Chrome 不可用或检查异常，无法判定。
+    """
+    from . import capture as capture_mod
+
+    checker = chrome_checker or capture_mod.default_chrome_checker
+
+    def _check_chrome() -> bool:
+        try:
+            return bool(capture_mod._call_hook(checker, config))
+        except Exception:  # noqa: BLE001
+            return False
+
+    was_running = _check_chrome()
+    chrome_started = False
+    chrome_ok = True
+    chrome_err: Optional[str] = None
+    if not was_running:
+        chrome_started = True
+        try:
+            chrome_ok, chrome_err = capture_mod.ensure_chrome(
+                config,
+                runner=None,
+                chrome_checker=chrome_checker,
+                chrome_starter=chrome_starter,
+            )
+        except Exception as e:  # noqa: BLE001
+            chrome_ok, chrome_err = False, f"{type(e).__name__}: {e}"
+
+    try:
+        if not chrome_ok:
+            result: Dict[str, Any] = {
+                "status": "warn",
+                "login_ok": None,
+                "logged_in": None,
+                "chrome_ok": False,
+                "chrome_started": chrome_started,
+                "detail": f"Agent Chrome 不可用：{chrome_err or 'CDP 不可达'}",
+            }
+        else:
+            try:
+                if login_checker is not None:
+                    res = capture_mod._call_hook(login_checker, config)
+                else:
+                    res = check_login(config, timeout=timeout)
+            except Exception as e:  # noqa: BLE001
+                res = {
+                    "status": "error",
+                    "detail": f"登录态检查异常：{type(e).__name__}: {e}",
+                    "raw": {},
+                }
+            norm = res if isinstance(res, Mapping) else {}
+            raw = norm.get("raw") if isinstance(norm.get("raw"), Mapping) else {}
+            logged_in = norm.get("logged_in", raw.get("logged_in"))
+            token_bad = bool(norm.get("token_invalid_805", raw.get("token_invalid_805", False)))
+            can_post = norm.get("can_post", raw.get("can_post"))
+            status_s = str(norm.get("status") or "").strip().lower()
+            login_ok = (
+                status_s == "ok"
+                and logged_in is not False
+                and not token_bad
+                and can_post is not False
+            )
+            detail = str(norm.get("detail") or "").strip() or (
+                "已登录，可发帖" if login_ok else "登录态异常"
+            )
+            result = {
+                "status": "ok" if login_ok else "warn",
+                "login_ok": login_ok,
+                "logged_in": logged_in,
+                "chrome_ok": True,
+                "chrome_started": chrome_started,
+                "detail": detail,
+            }
+    finally:
+        if chrome_started:
+            try:
+                capture_mod.stop_chrome(config, chrome_stopper=chrome_stopper)
+            except Exception:  # noqa: BLE001
+                pass
+
+    if conn is not None:
+        try:
+            dbmod.record_health(
+                conn,
+                "orbit_login_probe",
+                "ok" if result.get("login_ok") else "warn",
+                _clip(result.get("detail"), 300),
+                raw={k: v for k, v in result.items() if k != "detail"},
+                checked_at=now_iso(getattr(config, "tz", None)),
+            )
+        except Exception:  # noqa: BLE001
+            pass
+    return result
 
 
 # ---------------------------------------------------------------------------

@@ -1,0 +1,1636 @@
+# -*- coding: utf-8 -*-
+"""阶段 6 自动化测试：独立提示词文件、自动截图模块、调度器截图门禁、tg-find-chat（全离线）。"""
+
+import contextlib
+import io
+import json
+import sqlite3
+import struct
+import tempfile
+import unittest
+import zlib
+from contextlib import contextmanager
+from datetime import datetime
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+
+from automation import capture as capture_mod
+from automation import cli as cli_mod
+from automation import db as dbmod
+from automation import digest as digest_mod
+from automation import metrics as metrics_mod
+from automation import pipeline as pipeline_mod
+from automation import prompts_loader
+from automation import replies as replies_mod
+from automation import scheduler as scheduler_mod
+from automation import tg_bot as tg_bot_mod
+from automation.config import load_config
+
+
+# ---------------------------------------------------------------------------
+# 测试辅助
+# ---------------------------------------------------------------------------
+
+def make_config(tmp: Path, env=None):
+    merged = {"OKX_TZ": "Asia/Shanghai", "OKX_PROXY": "direct"}
+    if env:
+        merged.update(env)
+    return load_config(root_dir=tmp, env=merged, use_dotenv=False)
+
+
+@contextmanager
+def temp_env(env=None):
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        cfg = make_config(root, env)
+        conn = dbmod.init_db(cfg.db_path)
+        try:
+            yield root, cfg, conn
+        finally:
+            conn.close()
+
+
+def insert_post(conn, **fields):
+    data = {
+        "post_date": "2026-12-25",
+        "status": "ready",
+        "ending_type": "陈述",
+        "has_images": 0,
+        "source_origin": "auto",
+        "created_at": "2026-12-25T09:00:00+08:00",
+        "updated_at": "2026-12-25T09:00:00+08:00",
+    }
+    data.update(fields)
+    keys = list(data.keys())
+    sql = f"INSERT INTO posts({', '.join(keys)}) VALUES ({', '.join('?' for _ in keys)})"
+    cur = conn.execute(sql, [data[k] for k in keys])
+    conn.commit()
+    return int(cur.lastrowid)
+
+
+def _png_chunk(ctype: bytes, data: bytes) -> bytes:
+    return (
+        struct.pack(">I", len(data))
+        + ctype
+        + data
+        + struct.pack(">I", zlib.crc32(ctype + data) & 0xFFFFFFFF)
+    )
+
+
+def make_png_bytes(width=320, height=240, mode="pattern") -> bytes:
+    """生成测试用 8-bit RGB PNG（white/black/near_white/pattern）。"""
+    raw = bytearray()
+    for y in range(height):
+        raw.append(0)  # filter type 0
+        for x in range(width):
+            if mode == "white":
+                r = g = b = 255
+            elif mode == "black":
+                r = g = b = 0
+            elif mode == "near_white":
+                r = g = b = 250
+            else:  # pattern：每像素颜色不同，确保不是空白图
+                r = (x * 7 + y * 3) % 256
+                g = (x * 5 + y * 11) % 256
+                b = (x * 13 + y * 17) % 256
+            raw.extend((r, g, b))
+    ihdr = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
+    return (
+        b"\x89PNG\r\n\x1a\n"
+        + _png_chunk(b"IHDR", ihdr)
+        + _png_chunk(b"IDAT", zlib.compress(bytes(raw), 6))
+        + _png_chunk(b"IEND", b"")
+    )
+
+
+def write_png(path, mode="pattern", width=320, height=240):
+    p = Path(path)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_bytes(make_png_bytes(width, height, mode))
+    return p
+
+
+# ---------------------------------------------------------------------------
+# 1. prompts_loader
+# ---------------------------------------------------------------------------
+
+EXPECTED_PROMPT_FILES = [
+    "README.md",
+    "pipeline_plan_system.md",
+    "pipeline_plan_user.md",
+    "pipeline_outline_system.md",
+    "pipeline_outline_user.md",
+    "pipeline_outline_rubric.md",
+    "pipeline_draft_system.md",
+    "pipeline_draft_user.md",
+    "pipeline_draft_rubric.md",
+    "pipeline_review_system.md",
+    "pipeline_review_user.md",
+    "pipeline_rewrite_system.md",
+    "pipeline_rewrite_user.md",
+    "replies_classify_system.md",
+    "replies_classify_user.md",
+    "replies_draft_system.md",
+    "replies_draft_user.md",
+    "replies_suggest_system.md",
+    "replies_suggest_user.md",
+    "digest_summary_system.md",
+    "digest_summary_user.md",
+    "tg_bot_qa_system.md",
+]
+
+
+class TestPromptsLoader(unittest.TestCase):
+    def test_all_prompt_files_exist_and_non_empty(self):
+        prompts_dir = Path(prompts_loader.DEFAULT_PROMPTS_DIR)
+        self.assertTrue(prompts_dir.is_dir())
+        for name in EXPECTED_PROMPT_FILES:
+            path = prompts_dir / name
+            self.assertTrue(path.is_file(), f"缺少提示词文件：{name}")
+            self.assertTrue(path.read_text(encoding="utf-8").strip(), f"提示词文件为空：{name}")
+        for path in prompts_dir.glob("*.md"):
+            self.assertTrue(path.read_text(encoding="utf-8").strip(), f"提示词文件为空：{path.name}")
+
+    def test_render_placeholder_and_literal_json_braces(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            pdir = root / "prompts"
+            pdir.mkdir()
+            (pdir / "demo.md").write_text(
+                '你好 {{name}}，共 {{ count }} 次。JSON: {"a": {"b": 1}, "list": [1, 2]}',
+                encoding="utf-8",
+            )
+            cfg = make_config(root, {"OKX_PROMPTS_DIR": str(pdir)})
+            text = prompts_loader.load_prompt("demo", cfg)
+            self.assertIn('{"a": {"b": 1}, "list": [1, 2]}', text)
+            rendered = prompts_loader.render_prompt("demo", {"name": "小明", "count": 3}, cfg)
+            self.assertEqual(
+                rendered,
+                '你好 小明，共 3 次。JSON: {"a": {"b": 1}, "list": [1, 2]}',
+            )
+
+    def test_missing_placeholder_strict_raises_and_non_strict_keeps(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            pdir = root / "prompts"
+            pdir.mkdir()
+            (pdir / "tpl.md").write_text("A={{a}} B={{b}} C={{c}}", encoding="utf-8")
+            cfg = make_config(root, {"OKX_PROMPTS_DIR": str(pdir)})
+            with self.assertRaises(ValueError) as ctx:
+                prompts_loader.render_prompt("tpl", {"a": "1"}, cfg)
+            msg = str(ctx.exception)
+            self.assertIn("b", msg)
+            self.assertIn("c", msg)
+            rendered = prompts_loader.render_prompt(
+                "tpl", {"a": "1"}, cfg, strict=False
+            )
+            self.assertEqual(rendered, "A=1 B={{b}} C={{c}}")
+
+    def test_okx_prompts_dir_override_and_missing_file(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            pdir = root / "my_prompts"
+            pdir.mkdir()
+            (pdir / "tg_bot_qa_system.md").write_text("自定义问答系统提示词", encoding="utf-8")
+            cfg = make_config(root, {"OKX_PROMPTS_DIR": str(pdir)})
+            self.assertEqual(str(cfg.prompts_dir), str(pdir))
+            self.assertEqual(prompts_loader.load_prompt("tg_bot_qa_system", cfg), "自定义问答系统提示词")
+            with self.assertRaises(FileNotFoundError):
+                prompts_loader.load_prompt("not_exists_prompt", cfg)
+            with self.assertRaises(ValueError):
+                prompts_loader.load_prompt("../evil", cfg)
+            self.assertEqual(
+                prompts_loader.load_prompt("tg_bot_qa_system.md", cfg),
+                "自定义问答系统提示词",
+            )
+
+    def test_modules_load_split_prompt_files(self):
+        # 拆出的模块常量仍非空，且与提示词文件一致
+        self.assertEqual(
+            pipeline_mod.DRAFT_SYSTEM,
+            prompts_loader.load_prompt("pipeline_draft_system"),
+        )
+        self.assertEqual(
+            replies_mod.REPLY_DRAFT_SYSTEM,
+            prompts_loader.load_prompt("replies_draft_system"),
+        )
+        self.assertEqual(
+            digest_mod.DIGEST_SYSTEM,
+            prompts_loader.load_prompt("digest_summary_system"),
+        )
+        self.assertEqual(
+            tg_bot_mod.LLM_SYSTEM_PROMPT,
+            prompts_loader.load_prompt("tg_bot_qa_system"),
+        )
+        # 所有模板按各自占位符完整渲染不报错
+        prompt_dir = Path(prompts_loader.DEFAULT_PROMPTS_DIR)
+        for path in prompt_dir.glob("*.md"):
+            if path.name == "README.md":
+                continue
+            raw = path.read_text(encoding="utf-8")
+            import re
+            vars_ = sorted(set(re.findall(r"\{\{\s*([A-Za-z_][A-Za-z0-9_]*)\s*\}\}", raw)))
+            ctx = {v: "X" for v in vars_}
+            rendered = prompts_loader.render_prompt(path.name, ctx)
+            self.assertNotIn("{{", rendered, f"{path.name} 仍有未替换占位符")
+
+
+# ---------------------------------------------------------------------------
+# 2. capture：URL 安全、目标选择、空白检测、capture_for_post
+# ---------------------------------------------------------------------------
+
+class TestCaptureSafetyAndTargets(unittest.TestCase):
+    def test_is_safe_public_url_blocks_private_okx_pages_and_non_http(self):
+        blocked = [
+            "https://www.okx.com/trade-spot/btc-usdt",
+            "https://www.okx.com/trade-swap/btc-usdt-swap",
+            "https://www.okx.com/zh-hans/account/overview",
+            "https://www.okx.com/balance",
+            "https://www.okx.com/assets/overview",
+            "https://www.okx.com/wallet",
+            "https://www.okx.com/order/123",
+            "https://www.okx.com/portfolio",
+            "https://www.okx.com/my/",
+            "https://www.okx.com/login",
+            "https://www.okx.com/settings",
+            "https://www.okx.com/setting/security",
+            "https://www.okx.com/zh-hans/account",
+            "https://www.okx.com/withdraw",
+            "https://www.okx.com/positions",
+            "https://www.okx.com/subaccount",
+            "ftp://www.okx.com/orbit/post/1",
+            "javascript:alert(1)",
+            "file:///C:/secret.txt",
+            "data:text/html,hi",
+            "//www.tradingview.com/symbols/BTCUSD/",
+            "https://user:pass@www.okx.com/orbit/post/1",
+            "http://127.0.0.1:9333/json/version",
+            "http://192.168.1.10/account",
+            "http://2130706433/",
+            "http://0x7f000001/",
+            "http://127.1/",
+            "",
+            None,
+        ]
+        for url in blocked:
+            self.assertFalse(capture_mod.is_safe_public_url(url), f"应拒绝：{url!r}")
+
+        allowed = [
+            "https://www.tradingview.com/symbols/BTCUSD/",
+            "https://www.tradingview.com/symbols/ETHUSD/",
+            "https://www.tradingview.com/symbols/SPX/",
+            "https://www.coingecko.com/en/coins/bitcoin",
+            "https://www.coingecko.com/en/coins/ethereum",
+            "https://www.okx.com/zh-hans/orbit/topic/123456",
+            "https://www.okx.com/zh-hans/orbit/post/900",
+            "https://cointelegraph.com/news/bitcoin-etf-flows",
+            "https://www.theblock.co/post/123456/bitcoin",
+            "https://decrypt.co/123456/news",
+            "https://www.coindesk.com/markets/2026/12/24/btc/",
+            "https://farside.co.uk/btc/",
+        ]
+        for url in allowed:
+            self.assertTrue(capture_mod.is_safe_public_url(url), f"应放行：{url!r}")
+
+    def test_select_targets_chart_by_keywords(self):
+        with temp_env() as (root, cfg, conn):
+            cases = [
+                ("BTC 47,100 关键位", capture_mod.TV_BTC_URL),
+                ("ETH 以太坊 1,530 附近", capture_mod.TV_ETH_URL),
+                ("美股 标普500 和纳指走势", capture_mod.TV_SPX_URL),
+                ("原油 布伦特 油价观察", capture_mod.TV_OIL_URL),
+                ("黄金 金价 避险", capture_mod.TV_GOLD_URL),
+            ]
+            for text, expected_url in cases:
+                pid = insert_post(conn, final_text=text, summary="")
+                row = conn.execute("SELECT * FROM posts WHERE id=?", (pid,)).fetchone()
+                targets = capture_mod.select_capture_targets(conn, row)
+                self.assertGreaterEqual(len(targets), 1)
+                self.assertEqual(targets[0]["kind"], "chart")
+                self.assertEqual(targets[0]["url"], expected_url, text)
+            # BTC / ETH 保留 CoinGecko 备选
+            pid = insert_post(conn, final_text="BTC 行情", summary="")
+            row = conn.execute("SELECT * FROM posts WHERE id=?", (pid,)).fetchone()
+            t = capture_mod.select_capture_targets(conn, row)[0]
+            self.assertIn(capture_mod.CG_BTC_URL, t["fallbacks"])
+            pid = insert_post(conn, final_text="ETH 行情", summary="")
+            row = conn.execute("SELECT * FROM posts WHERE id=?", (pid,)).fetchone()
+            t = capture_mod.select_capture_targets(conn, row)[0]
+            self.assertIn(capture_mod.CG_ETH_URL, t["fallbacks"])
+
+    def test_select_targets_topic_share_url_and_media_fallback(self):
+        with temp_env() as (root, cfg, conn):
+            dbmod.upsert_topic(conn, {
+                "id": "T1",
+                "title": "交易之声",
+                "shareUrl": "https://www.okx.com/zh-hans/orbit/topic/777",
+                "raw": {"shareUrl": "https://www.okx.com/zh-hans/orbit/topic/777"},
+            })
+            pid = insert_post(conn, final_text="BTC 复盘", topic_id="T1", topic_title="交易之声")
+            row = conn.execute("SELECT * FROM posts WHERE id=?", (pid,)).fetchone()
+            targets = capture_mod.select_capture_targets(conn, row)
+            self.assertEqual(len(targets), 2)
+            self.assertEqual(targets[1]["kind"], "topic")
+            self.assertEqual(targets[1]["url"], "https://www.okx.com/zh-hans/orbit/topic/777")
+
+            # 话题 shareUrl 不安全 -> 回退到关联 materials 白名单媒体
+            dbmod.upsert_topic(conn, {
+                "id": "T2",
+                "title": "坏链接话题",
+                "raw": {"shareUrl": "https://www.okx.com/account/overview"},
+            })
+            dbmod.upsert_material(
+                conn, "news", "m1",
+                title="Bitcoin ETF flows surge",
+                url="https://cointelegraph.com/news/bitcoin-etf-flows-surge",
+                coin_tags=["BTC"],
+                fetched_at="2026-12-25T09:00:00+08:00",
+            )
+            pid2 = insert_post(
+                conn, final_text="BTC ETF 资金流入", topic_id="T2", topic_title="坏链接话题"
+            )
+            row2 = conn.execute("SELECT * FROM posts WHERE id=?", (pid2,)).fetchone()
+            targets2 = capture_mod.select_capture_targets(conn, row2)
+            self.assertEqual(len(targets2), 2)
+            self.assertEqual(targets2[1]["kind"], "news")
+            self.assertEqual(
+                targets2[1]["url"], "https://cointelegraph.com/news/bitcoin-etf-flows-surge"
+            )
+
+            # 话题 raw_json 里没有 shareUrl（话题榜采集的真实数据形态）-> 按 topic_id 拼标准话题页 URL
+            dbmod.upsert_topic(conn, {
+                "id": "T3",
+                "title": "无 shareUrl 话题",
+                "raw": {"id": "T3", "title": "无 shareUrl 话题"},
+            })
+            pid_t3 = insert_post(
+                conn, final_text="BTC 无 shareUrl 话题复盘", topic_id="T3", topic_title="无 shareUrl 话题"
+            )
+            row_t3 = conn.execute("SELECT * FROM posts WHERE id=?", (pid_t3,)).fetchone()
+            targets_t3 = capture_mod.select_capture_targets(conn, row_t3)
+            self.assertEqual(len(targets_t3), 2)
+            self.assertEqual(targets_t3[1]["kind"], "topic")
+            self.assertEqual(
+                targets_t3[1]["url"], "https://www.okx.com/zh-hans/orbit/topic/T3"
+            )
+
+            # 非白名单媒体 / 不安全 URL 不作为新闻目标
+            with temp_env() as (root3, cfg3, conn3):
+                dbmod.upsert_material(
+                    conn3, "news", "bad1",
+                    title="random site",
+                    url="https://example.com/news/bitcoin",
+                    fetched_at="2026-12-25T09:00:00+08:00",
+                )
+                dbmod.upsert_material(
+                    conn3, "news", "bad2",
+                    title="private okx",
+                    url="https://cointelegraph.com/account/secret",
+                    fetched_at="2026-12-25T09:00:00+08:00",
+                )
+                pid3 = insert_post(conn3, final_text="BTC 新闻")
+                row3 = conn3.execute("SELECT * FROM posts WHERE id=?", (pid3,)).fetchone()
+                targets3 = capture_mod.select_capture_targets(conn3, row3)
+                self.assertEqual(len(targets3), 1)
+                self.assertEqual(targets3[0]["kind"], "chart")
+
+            # 白名单媒体但与正文无关键词/币种命中 -> 不选为新闻目标
+            with temp_env() as (root4, cfg4, conn4):
+                dbmod.upsert_material(
+                    conn4, "news", "unrelated",
+                    title="Ethereum staking yield review",
+                    url="https://cointelegraph.com/news/ethereum-staking-yield",
+                    fetched_at="2026-12-25T09:00:00+08:00",
+                )
+                pid4 = insert_post(conn4, final_text="BTC 47,100 关键位复盘")
+                row4 = conn4.execute("SELECT * FROM posts WHERE id=?", (pid4,)).fetchone()
+                targets4 = capture_mod.select_capture_targets(conn4, row4)
+                self.assertEqual(len(targets4), 1)
+                self.assertEqual(targets4[0]["kind"], "chart")
+
+    def test_is_blank_png_detects_white_black_and_rejects_content_or_non_png(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            white = write_png(root / "white.png", "white")
+            black = write_png(root / "black.png", "black")
+            near = write_png(root / "near.png", "near_white")
+            content = write_png(root / "content.png", "pattern")
+            jpg_like = root / "fake.jpg"
+            jpg_like.write_bytes(b"\xff\xd8\xff\xe0" + b"0" * 100)
+            self.assertTrue(capture_mod.is_blank_png(white))
+            self.assertTrue(capture_mod.is_blank_png(black))
+            self.assertTrue(capture_mod.is_blank_png(near))
+            self.assertFalse(capture_mod.is_blank_png(content))
+            self.assertFalse(capture_mod.is_blank_png(jpg_like))
+            self.assertFalse(capture_mod.is_blank_png(root / "not_exist.png"))
+
+    def test_capture_for_post_success_writes_paths_and_step(self):
+        with temp_env() as (root, cfg, conn):
+            dbmod.upsert_topic(conn, {
+                "id": "T1",
+                "title": "交易之声",
+                "raw": {"shareUrl": "https://www.okx.com/zh-hans/orbit/topic/555"},
+            })
+            pid = insert_post(
+                conn, post_date="2026-12-25", status="ready", has_images=1,
+                final_text="BTC 47,100 关键位复盘", topic_id="T1", topic_title="交易之声",
+            )
+            calls = []
+
+            def fake_runner(script, *, env=None, timeout=None, url=None, path=None, config=None):
+                calls.append({
+                    "script": script, "env": dict(env or {}), "url": url,
+                    "path": path, "timeout": timeout,
+                })
+                write_png(path, "pattern")
+                return {"ok": True}
+
+            res = capture_mod.capture_for_post(conn, cfg, pid, runner=fake_runner)
+            self.assertTrue(res["ok"], res)
+            self.assertEqual(len(res["paths"]), 2)
+            self.assertEqual(len(calls), 2)
+            self.assertEqual(calls[0]["env"].get("BH_OWNER"), "claude")
+            self.assertEqual(calls[0]["env"].get("PYTHONIOENCODING"), "utf-8")
+            self.assertIn("new_tab(", calls[0]["script"])
+            self.assertIn("capture_screenshot(", calls[0]["script"])
+            self.assertEqual(
+                Path(res["paths"][0]).name, f"post_{pid}_1_chart.png"
+            )
+            self.assertEqual(
+                Path(res["paths"][1]).name, f"post_{pid}_2_topic.png"
+            )
+            expected_rel_prefix = (
+                Path(cfg.data_dir) / "captures" / "2026-12-25"
+            ).relative_to(cfg.root_dir).as_posix()
+            self.assertTrue(
+                res["paths"][0].startswith(expected_rel_prefix + "/"), res["paths"][0]
+            )
+            self.assertFalse(Path(res["paths"][0]).is_absolute())
+            self.assertTrue((Path(cfg.root_dir) / res["paths"][0]).is_file())
+
+            row = conn.execute("SELECT * FROM posts WHERE id=?", (pid,)).fetchone()
+            stored = json.loads(row["image_paths_json"])
+            self.assertEqual(stored, res["paths"])
+            step = conn.execute(
+                "SELECT * FROM step_runs WHERE step_name='capture' AND post_id=? ORDER BY id DESC LIMIT 1",
+                (pid,),
+            ).fetchone()
+            self.assertIsNotNone(step)
+            self.assertEqual(step["status"], "ok")
+
+    def test_capture_for_post_falls_back_to_alternate_url(self):
+        with temp_env() as (root, cfg, conn):
+            dbmod.upsert_topic(conn, {
+                "id": "T1",
+                "title": "交易之声",
+                "raw": {"shareUrl": "https://www.okx.com/zh-hans/orbit/topic/666"},
+            })
+            pid = insert_post(
+                conn, post_date="2026-12-25", status="ready", has_images=1,
+                final_text="BTC 关键位", topic_id="T1", topic_title="交易之声",
+            )
+            urls = []
+
+            def fake_runner(script, *, env=None, timeout=None, url=None, path=None, config=None):
+                urls.append(url)
+                if "tradingview.com" in str(url):
+                    write_png(path, "white")  # 空白图 -> 应被检出并尝试备选
+                else:
+                    write_png(path, "pattern")
+                return {"ok": True}
+
+            res = capture_mod.capture_for_post(conn, cfg, pid, runner=fake_runner)
+            self.assertTrue(res["ok"], res)
+            self.assertEqual(len(res["paths"]), 2)
+            self.assertEqual(urls[0], capture_mod.TV_BTC_URL)
+            self.assertEqual(urls[1], capture_mod.CG_BTC_URL)
+            self.assertEqual(urls[2], "https://www.okx.com/zh-hans/orbit/topic/666")
+            self.assertTrue(res["warnings"])
+            self.assertTrue(any("备选" in w or "coingecko" in w.lower() for w in res["warnings"]))
+
+    def test_capture_for_post_all_fail_returns_ok_false_without_bad_paths(self):
+        with temp_env() as (root, cfg, conn):
+            dbmod.upsert_topic(conn, {
+                "id": "T1",
+                "title": "交易之声",
+                "raw": {"shareUrl": "https://www.okx.com/zh-hans/orbit/topic/666"},
+            })
+            pid = insert_post(
+                conn, post_date="2026-12-25", status="ready", has_images=1,
+                final_text="BTC 关键位", image_paths_json=None,
+                topic_id="T1", topic_title="交易之声",
+            )
+
+            def bad_runner(script, *, env=None, timeout=None, url=None, path=None, config=None):
+                raise RuntimeError("mock harness failure")
+
+            res = capture_mod.capture_for_post(conn, cfg, pid, runner=bad_runner)
+            self.assertFalse(res["ok"])
+            self.assertEqual(res["paths"], [])
+            self.assertTrue(res["errors"])
+            row = conn.execute("SELECT * FROM posts WHERE id=?", (pid,)).fetchone()
+            self.assertIsNone(row["image_paths_json"])
+            step = conn.execute(
+                "SELECT * FROM step_runs WHERE step_name='capture' AND post_id=? ORDER BY id DESC LIMIT 1",
+                (pid,),
+            ).fetchone()
+            self.assertIsNotNone(step)
+            self.assertEqual(step["status"], "error")
+
+    def test_capture_for_post_blank_and_undersized_images_rejected(self):
+        with temp_env() as (root, cfg, conn):
+            dbmod.upsert_topic(conn, {
+                "id": "T1",
+                "title": "交易之声",
+                "raw": {"shareUrl": "https://www.okx.com/zh-hans/orbit/topic/666"},
+            })
+            pid = insert_post(
+                conn, post_date="2026-12-25", status="ready", has_images=1,
+                final_text="BTC 关键位", image_paths_json='["old/keep.png"]',
+                topic_id="T1", topic_title="交易之声",
+            )
+
+            def tiny_blank_runner(script, *, env=None, timeout=None, url=None, path=None, config=None):
+                write_png(path, "white", width=20, height=20)
+                return {"ok": True}
+
+            res = capture_mod.capture_for_post(conn, cfg, pid, runner=tiny_blank_runner)
+            self.assertFalse(res["ok"])
+            self.assertEqual(res["paths"], [])
+            row = conn.execute("SELECT * FROM posts WHERE id=?", (pid,)).fetchone()
+            # 失败时不动原有 image_paths_json
+            self.assertEqual(row["image_paths_json"], '["old/keep.png"]')
+
+    def test_capture_for_post_chrome_unavailable(self):
+        with temp_env() as (root, cfg, conn):
+            dbmod.upsert_topic(conn, {
+                "id": "T1",
+                "title": "交易之声",
+                "raw": {"shareUrl": "https://www.okx.com/zh-hans/orbit/topic/666"},
+            })
+            pid = insert_post(
+                conn, post_date="2026-12-25", status="ready", has_images=1,
+                final_text="BTC 关键位", topic_id="T1", topic_title="交易之声",
+            )
+            called = []
+
+            def fake_runner(script, *, env=None, timeout=None, url=None, path=None, config=None):
+                called.append(url)
+                write_png(path, "pattern")
+                return {"ok": True}
+
+            res = capture_mod.capture_for_post(
+                conn, cfg, pid, runner=fake_runner, chrome_checker=lambda c: False
+            )
+            self.assertFalse(res["ok"])
+            self.assertEqual(called, [])
+            self.assertTrue(any("CDP" in e for e in res["errors"]))
+
+    def test_capture_for_post_keep_chrome_and_stopper(self):
+        with temp_env() as (root, cfg, conn):
+            dbmod.upsert_topic(conn, {
+                "id": "T1",
+                "title": "交易之声",
+                "raw": {"shareUrl": "https://www.okx.com/zh-hans/orbit/topic/666"},
+            })
+            pid = insert_post(
+                conn, post_date="2026-12-25", status="ready", has_images=1,
+                final_text="BTC 关键位", topic_id="T1", topic_title="交易之声",
+            )
+            stopped = []
+
+            def fake_runner(script, *, env=None, timeout=None, url=None, path=None, config=None):
+                write_png(path, "pattern")
+                return {"ok": True}
+
+            def fake_checker(cfg_):
+                return True
+
+            res = capture_mod.capture_for_post(
+                conn, cfg, pid, runner=fake_runner,
+                chrome_checker=fake_checker, chrome_stopper=lambda c: stopped.append(1),
+                keep_chrome=True,
+            )
+            self.assertTrue(res["ok"])
+            self.assertEqual(stopped, [])
+
+            pid2 = insert_post(
+                conn, post_date="2026-12-25", status="ready", has_images=1,
+                final_text="BTC 关键位", topic_id="T1", topic_title="交易之声",
+            )
+            res2 = capture_mod.capture_for_post(
+                conn, cfg, pid2, runner=fake_runner,
+                chrome_checker=fake_checker, chrome_stopper=lambda c: stopped.append(1),
+            )
+            self.assertTrue(res2["ok"])
+            self.assertEqual(stopped, [1])
+
+    def test_capture_for_post_requires_two_images(self):
+        # 只有 1 个可用目标（无话题/无匹配新闻）：直接失败，不启动 Chrome、不写库
+        with temp_env() as (root, cfg, conn):
+            pid = insert_post(
+                conn, post_date="2026-12-25", status="ready", has_images=1,
+                final_text="BTC 关键位", image_paths_json=None,
+            )
+            called = []
+
+            def fake_runner(script, *, env=None, timeout=None, url=None, path=None, config=None):
+                called.append(url)
+                write_png(path, "pattern")
+                return {"ok": True}
+
+            res = capture_mod.capture_for_post(conn, cfg, pid, runner=fake_runner)
+            self.assertFalse(res["ok"])
+            self.assertEqual(res["paths"], [])
+            self.assertEqual(called, [])
+            self.assertTrue(any("至少需要 2 张" in e for e in res["errors"]))
+            row = conn.execute("SELECT * FROM posts WHERE id=?", (pid,)).fetchone()
+            self.assertIsNone(row["image_paths_json"])
+
+        # 2 个目标只截到 1 张：同样失败，不写 image_paths_json
+        with temp_env() as (root, cfg, conn):
+            dbmod.upsert_topic(conn, {
+                "id": "T1",
+                "title": "交易之声",
+                "raw": {"shareUrl": "https://www.okx.com/zh-hans/orbit/topic/666"},
+            })
+            pid = insert_post(
+                conn, post_date="2026-12-25", status="ready", has_images=1,
+                final_text="BTC 关键位", image_paths_json=None,
+                topic_id="T1", topic_title="交易之声",
+            )
+
+            def half_runner(script, *, env=None, timeout=None, url=None, path=None, config=None):
+                if "tradingview.com" in str(url):
+                    write_png(path, "pattern")
+                else:
+                    write_png(path, "white")  # 话题页截成空白 -> 第二张失败
+                return {"ok": True}
+
+            res = capture_mod.capture_for_post(conn, cfg, pid, runner=half_runner)
+            self.assertFalse(res["ok"])
+            self.assertEqual(res["paths"], [])
+            self.assertTrue(any("至少需要 2 张" in e for e in res["errors"]))
+            row = conn.execute("SELECT * FROM posts WHERE id=?", (pid,)).fetchone()
+            self.assertIsNone(row["image_paths_json"])
+            step = conn.execute(
+                "SELECT * FROM step_runs WHERE step_name='capture' AND post_id=? ORDER BY id DESC LIMIT 1",
+                (pid,),
+            ).fetchone()
+            self.assertIsNotNone(step)
+            self.assertEqual(step["status"], "error")
+
+    def test_capture_for_post_uses_injected_now(self):
+        with temp_env() as (root, cfg, conn):
+            dbmod.upsert_topic(conn, {
+                "id": "T1",
+                "title": "交易之声",
+                "raw": {"shareUrl": "https://www.okx.com/zh-hans/orbit/topic/666"},
+            })
+            pid = insert_post(
+                conn, post_date="2026-12-25", status="ready", has_images=1,
+                final_text="BTC 关键位", topic_id="T1", topic_title="交易之声",
+                updated_at="2026-12-25T07:00:00+08:00",
+            )
+
+            def fake_runner(script, *, env=None, timeout=None, url=None, path=None, config=None):
+                write_png(path, "pattern")
+                return {"ok": True}
+
+            injected = "2026-12-25T08:30:00+08:00"
+            res = capture_mod.capture_for_post(
+                conn, cfg, pid, runner=fake_runner, now=injected
+            )
+            self.assertTrue(res["ok"], res)
+            step = conn.execute(
+                "SELECT * FROM step_runs WHERE step_name='capture' AND post_id=? ORDER BY id DESC LIMIT 1",
+                (pid,),
+            ).fetchone()
+            self.assertEqual(step["started_at"], injected)
+            self.assertEqual(step["finished_at"], injected)
+            row = conn.execute("SELECT * FROM posts WHERE id=?", (pid,)).fetchone()
+            self.assertEqual(row["updated_at"], injected)
+
+
+# ---------------------------------------------------------------------------
+# 3. scheduler：到期 ready 帖先截图，失败阻止发布
+# ---------------------------------------------------------------------------
+
+class TestSchedulerCaptureGate(unittest.TestCase):
+    MORNING = "2026-12-25T10:00:00+08:00"
+
+    def _steps(self, calls, task):
+        def fn(conn, config, **ctx):
+            calls.append({"task": task, "post_id": ctx.get("post_id")})
+            if task == "publish":
+                return {"status": "published", "post_id": ctx.get("post_id")}
+            return {"status": "ok", "task": task, "post_id": ctx.get("post_id")}
+        return fn
+
+    def _all_steps(self, calls):
+        return {
+            task: self._steps(calls, task)
+            for task in ("health", "collect", "metrics", "plan", "prepare", "publish", "replies", "digest")
+        }
+
+    def _seed_last_runs_now(self, conn, now_s):
+        for task in ("health", "collect", "metrics", "plan", "replies", "digest"):
+            dbmod.set_setting(conn, f"last_run_{task}", now_s)
+
+    def test_tick_captures_before_publish_for_ready_post_missing_images(self):
+        with temp_env() as (root, cfg, conn):
+            self._seed_last_runs_now(conn, self.MORNING)
+            pid = insert_post(
+                conn, post_date="2026-12-25", status="ready",
+                target_at="2026-12-25T09:55:00+08:00",
+                has_images=1, image_paths_json=None,
+                final_text="BTC 到期帖",
+            )
+            calls = []
+            steps = self._all_steps(calls)
+            cap_calls = []
+            cap_ctx = []
+
+            def fake_capture(conn_, config_, post_id, **ctx):
+                cap_calls.append(post_id)
+                cap_ctx.append(ctx)
+                paths = [
+                    "data/captures/2026-12-25/a.png",
+                    "data/captures/2026-12-25/b.png",
+                ]
+                conn_.execute(
+                    "UPDATE posts SET image_paths_json=? WHERE id=?",
+                    (json.dumps(paths), post_id),
+                )
+                conn_.commit()
+                return {
+                    "ok": True, "post_id": post_id, "status": "ok",
+                    "paths": paths, "errors": [], "warnings": [],
+                    "targets": [],
+                }
+
+            res = scheduler_mod.tick(
+                conn, cfg, now=self.MORNING, llm=object(),
+                steps=steps, capture_fn=fake_capture,
+            )
+            self.assertEqual(cap_calls, [pid])
+            self.assertTrue(cap_ctx[0].get("keep_chrome"))
+            pub_calls = [c for c in calls if c["task"] == "publish"]
+            self.assertEqual([c["post_id"] for c in pub_calls], [pid])
+            self.assertLess(res["executed"].index("capture"), res["executed"].index("publish"))
+            self.assertTrue(res["results"]["capture"]["ok"])
+            self.assertEqual(res["results"]["publish"]["status"], "published")
+
+    def test_tick_skips_publish_and_alerts_when_capture_fails(self):
+        with temp_env() as (root, cfg, conn):
+            self._seed_last_runs_now(conn, self.MORNING)
+            pid = insert_post(
+                conn, post_date="2026-12-25", status="ready",
+                target_at="2026-12-25T09:55:00+08:00",
+                has_images=1, image_paths_json="",
+                final_text="BTC 到期帖",
+            )
+            calls = []
+            steps = self._all_steps(calls)
+
+            def bad_capture(conn_, config_, post_id, **ctx):
+                return {
+                    "ok": False, "post_id": post_id, "status": "error",
+                    "paths": [], "errors": ["mock 截图失败"], "warnings": [],
+                    "targets": [],
+                }
+
+            res = scheduler_mod.tick(
+                conn, cfg, now=self.MORNING, llm=object(),
+                steps=steps, capture_fn=bad_capture,
+            )
+            pub_calls = [c for c in calls if c["task"] == "publish"]
+            self.assertEqual(pub_calls, [])
+            self.assertIn("capture", res["executed"])
+            self.assertNotIn("publish", res["executed"])
+            self.assertEqual(res["status"], "warn")
+            self.assertTrue(any("capture" in e for e in res["errors"]))
+            # 告警写入 alerts
+            alert = conn.execute(
+                "SELECT * FROM alerts WHERE dedupe_key = ? ORDER BY id DESC LIMIT 1",
+                (f"capture_failed:{pid}",),
+            ).fetchone()
+            self.assertIsNotNone(alert)
+            self.assertIn("自动截图失败", alert["title"])
+            # 帖子仍保持 ready，未发布
+            row = conn.execute("SELECT * FROM posts WHERE id=?", (pid,)).fetchone()
+            self.assertEqual(row["status"], "ready")
+
+    def test_tick_skips_publish_when_capture_only_one_image(self):
+        with temp_env() as (root, cfg, conn):
+            self._seed_last_runs_now(conn, self.MORNING)
+            pid = insert_post(
+                conn, post_date="2026-12-25", status="ready",
+                target_at="2026-12-25T09:55:00+08:00",
+                has_images=1, image_paths_json=None,
+                final_text="BTC 到期帖",
+            )
+            calls = []
+            steps = self._all_steps(calls)
+
+            def one_image_capture(conn_, config_, post_id, **ctx):
+                return {
+                    "ok": True, "post_id": post_id, "status": "ok",
+                    "paths": ["data/captures/2026-12-25/only.png"],
+                    "errors": [], "warnings": [], "targets": [],
+                }
+
+            res = scheduler_mod.tick(
+                conn, cfg, now=self.MORNING, llm=object(),
+                steps=steps, capture_fn=one_image_capture,
+            )
+            pub_calls = [c for c in calls if c["task"] == "publish"]
+            self.assertEqual(pub_calls, [])
+            self.assertIn("capture", res["executed"])
+            self.assertNotIn("publish", res["executed"])
+            self.assertFalse(res["results"]["capture"]["ok"])
+            self.assertEqual(res["status"], "warn")
+            alert = conn.execute(
+                "SELECT * FROM alerts WHERE dedupe_key = ? ORDER BY id DESC LIMIT 1",
+                (f"capture_failed:{pid}",),
+            ).fetchone()
+            self.assertIsNotNone(alert)
+            self.assertIn("至少需要 2 张", alert["body"])
+            row = conn.execute("SELECT * FROM posts WHERE id=?", (pid,)).fetchone()
+            self.assertEqual(row["status"], "ready")
+
+    def test_tick_multi_publish_blocked_reports_warn(self):
+        with temp_env() as (root, cfg, conn):
+            self._seed_last_runs_now(conn, self.MORNING)
+            pid1 = insert_post(
+                conn, post_date="2026-12-25", status="ready",
+                target_at="2026-12-25T09:55:00+08:00",
+                has_images=0, final_text="第一篇",
+            )
+            pid2 = insert_post(
+                conn, post_date="2026-12-25", status="ready",
+                target_at="2026-12-25T09:56:00+08:00",
+                has_images=0, final_text="第二篇",
+            )
+            calls = []
+            steps = self._all_steps(calls)
+
+            def blocked_publish(conn_, config_, **ctx):
+                calls.append({"task": "publish", "post_id": ctx.get("post_id")})
+                return {
+                    "status": "blocked",
+                    "post_id": ctx.get("post_id"),
+                    "reason": "publish_mode",
+                }
+
+            steps["publish"] = blocked_publish
+            res = scheduler_mod.tick(
+                conn, cfg, now=self.MORNING, llm=object(), steps=steps,
+            )
+            pub_calls = [c for c in calls if c["task"] == "publish"]
+            self.assertEqual(sorted(c["post_id"] for c in pub_calls), sorted([pid1, pid2]))
+            self.assertEqual(res["results"]["publish"]["blocked"], 2)
+            self.assertEqual(res["results"]["publish"]["status"], "warn")
+
+    def test_tick_no_capture_when_images_exist_or_flag_off(self):
+        with temp_env() as (root, cfg, conn):
+            self._seed_last_runs_now(conn, self.MORNING)
+            pid = insert_post(
+                conn, post_date="2026-12-25", status="ready",
+                target_at="2026-12-25T09:55:00+08:00",
+                has_images=1, image_paths_json='["/tmp/a.png"]',
+                final_text="已有图帖子",
+            )
+            calls = []
+            cap_calls = []
+
+            def fake_capture(conn_, config_, post_id, **ctx):
+                cap_calls.append(post_id)
+                return {"ok": True, "paths": ["/tmp/cap.png"]}
+
+            res = scheduler_mod.tick(
+                conn, cfg, now=self.MORNING, llm=object(),
+                steps=self._all_steps(calls), capture_fn=fake_capture,
+            )
+            self.assertEqual(cap_calls, [])
+            self.assertNotIn("capture", res["executed"])
+            pub_calls = [c for c in calls if c["task"] == "publish"]
+            self.assertEqual([c["post_id"] for c in pub_calls], [pid])
+
+        with temp_env(env={"OKX_CAPTURE_ENABLED": "0"}) as (root, cfg, conn):
+            self._seed_last_runs_now(conn, self.MORNING)
+            pid = insert_post(
+                conn, post_date="2026-12-25", status="ready",
+                target_at="2026-12-25T09:55:00+08:00",
+                has_images=1, image_paths_json=None,
+                final_text="关闭截图帖子",
+            )
+            calls = []
+            cap_calls = []
+
+            def fake_capture2(conn_, config_, post_id, **ctx):
+                cap_calls.append(post_id)
+                return {"ok": True, "paths": ["/tmp/cap.png"]}
+
+            res = scheduler_mod.tick(
+                conn, cfg, now=self.MORNING, llm=object(),
+                steps=self._all_steps(calls), capture_fn=fake_capture2,
+            )
+            self.assertEqual(cap_calls, [])
+            pub_calls = [c for c in calls if c["task"] == "publish"]
+            self.assertEqual([c["post_id"] for c in pub_calls], [pid])
+
+
+# ---------------------------------------------------------------------------
+# 4. tg-find-chat
+# ---------------------------------------------------------------------------
+
+class TestTgFindChat(unittest.TestCase):
+    TOKEN = "123456:SUPER_SECRET_BOT_TOKEN_ABC"
+
+    def _updates(self):
+        return [
+            {
+                "update_id": 1,
+                "message": {
+                    "message_id": 10,
+                    "chat": {"id": 111222333, "username": "alice", "first_name": "Alice"},
+                    "text": "hello bot",
+                },
+            },
+            {
+                "update_id": 2,
+                "message": {
+                    "message_id": 11,
+                    "chat": {"id": 444555666, "username": "", "first_name": "Bob"},
+                    "text": "status",
+                },
+            },
+            {
+                "update_id": 3,
+                "message": {
+                    "message_id": 12,
+                    "chat": {"id": 111222333, "username": "alice", "first_name": "Alice"},
+                    "text": "ping " + self.TOKEN,
+                },
+            },
+        ]
+
+    def test_tg_find_chat_prints_chat_ids_and_masks_token(self):
+        with tempfile.TemporaryDirectory() as td:
+            cfg = make_config(
+                Path(td),
+                {"TG_BOT_TOKEN": self.TOKEN, "TG_CHAT_ID": "", "TG_PROXY": "direct"},
+            )
+            updates = self._updates()
+            token_value = self.TOKEN
+
+            class FakeClient:
+                token = token_value
+
+                def get_updates(self, offset=None, timeout=25):
+                    return updates
+
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                rc = cli_mod.cmd_tg_find_chat(cfg, client=FakeClient())
+            out = buf.getvalue()
+            self.assertEqual(rc, 0)
+            self.assertIn("chat_id=111222333", out)
+            self.assertIn("chat_id=444555666", out)
+            self.assertIn("@alice", out)
+            self.assertIn("Alice", out)
+            self.assertIn("Bob", out)
+            self.assertNotIn(self.TOKEN, out)
+            self.assertNotIn("SUPER_SECRET_BOT_TOKEN_ABC", out)
+
+    def test_tg_find_chat_without_chat_id_uses_token_only(self):
+        with tempfile.TemporaryDirectory() as td:
+            cfg = make_config(
+                Path(td),
+                {"TG_BOT_TOKEN": self.TOKEN, "TG_CHAT_ID": "", "TG_PROXY": "direct"},
+            )
+            updates = self._updates()[:1]
+            token_value = self.TOKEN
+
+            class FakeClient:
+                token = token_value
+                called_timeout = None
+
+                def get_updates(self, offset=None, timeout=25):
+                    FakeClient.called_timeout = timeout
+                    return updates
+
+            buf = io.StringIO()
+            with patch.object(
+                cli_mod.notify_tg_mod.TelegramClient, "from_config",
+                side_effect=lambda cfg_, **kw: FakeClient(),
+            ):
+                with contextlib.redirect_stdout(buf):
+                    rc = cli_mod.cmd_tg_find_chat(cfg)
+            out = buf.getvalue()
+            self.assertEqual(rc, 0)
+            self.assertEqual(FakeClient.called_timeout, 3)
+            self.assertIn("chat_id=111222333", out)
+            self.assertNotIn(self.TOKEN, out)
+
+    def test_tg_find_chat_requires_token(self):
+        with tempfile.TemporaryDirectory() as td:
+            cfg = make_config(Path(td), {"TG_BOT_TOKEN": "", "TG_CHAT_ID": ""})
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                rc = cli_mod.cmd_tg_find_chat(cfg)
+            self.assertEqual(rc, 1)
+            self.assertIn("TG_BOT_TOKEN", err.getvalue())
+
+    def test_tg_find_chat_empty_updates(self):
+        with tempfile.TemporaryDirectory() as td:
+            cfg = make_config(Path(td), {"TG_BOT_TOKEN": self.TOKEN, "TG_CHAT_ID": ""})
+            token_value = self.TOKEN
+
+            class EmptyClient:
+                token = token_value
+
+                def get_updates(self, offset=None, timeout=25):
+                    return []
+
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                rc = cli_mod.cmd_tg_find_chat(cfg, client=EmptyClient())
+            self.assertEqual(rc, 0)
+            self.assertIn("没有收到消息", buf.getvalue())
+            self.assertNotIn(self.TOKEN, buf.getvalue())
+
+
+# ---------------------------------------------------------------------------
+# 5. 评论 AI 回复建议（/ai -> /accept / /cancel）
+# ---------------------------------------------------------------------------
+
+class _AiLLM:
+    def __init__(self, output):
+        self.output = output
+        self.prompts = []
+
+    def generate_json(self, prompt, system="", effort=None, timeout=None, max_repairs=2):
+        self.prompts.append({"prompt": prompt, "system": system})
+        return self.output
+
+
+class _FakeCommentRunner:
+    def __init__(self, *, rc=0, stdout='{"ok": true}'):
+        self.rc = rc
+        self.stdout = stdout
+        self.calls = []
+
+    def __call__(self, cmd, cwd=None, env=None, timeout=None):
+        self.calls.append([str(c) for c in cmd])
+        return SimpleNamespace(returncode=self.rc, stdout=self.stdout, stderr="")
+
+
+class TestAiCommentReplyApproval(unittest.TestCase):
+    def _seed_post_comment(self, conn, suffix="1", text="止损位是不是写错了？"):
+        pid = insert_post(
+            conn, post_date="2026-12-25", status="published",
+            content_id=f"C-AI-{suffix}", final_text="模拟帖子正文：BTC 47,000 附近，我空仓等回踩。",
+            topic_title="模拟话题",
+        )
+        cur = conn.execute(
+            "INSERT INTO comments(content_id, comment_id, author_name, text, comment_time, "
+            "classification, action, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?)",
+            (f"C-AI-{suffix}", f"CMT-{suffix}", "读者甲", text, "2026-12-25T10:00:00+08:00",
+             "correction", "needs_human", "2026-12-25T10:01:00+08:00", "2026-12-25T10:01:00+08:00"),
+        )
+        conn.commit()
+        return pid, int(cur.lastrowid)
+
+    def test_ai_suggest_then_accept_sends_only_after_confirm(self):
+        with temp_env() as (root, cfg, conn):
+            _pid, row_id = self._seed_post_comment(conn, "1")
+            llm = _AiLLM({
+                "analysis": "读者指出止损位可能有误，先核对原文数字，语气诚恳。",
+                "reply": "谢谢提醒，这个止损位我回头核对一下原文，确认后更新。",
+            })
+            out = tg_bot_mod._route_message(conn, cfg, "/ai CMT-1", llm=llm)
+            self.assertIn("AI 分析：读者指出止损位可能有误", out)
+            self.assertIn(
+                "将要回复 读者甲，内容为：谢谢提醒，这个止损位我回头核对一下原文，确认后更新。", out
+            )
+            self.assertIn("请点击下方按钮", out)
+            kb = out.reply_markup["inline_keyboard"]
+            self.assertEqual([b["text"] for b in kb[0]], ["✅ 确认发送", "❌ 取消"])
+            self.assertEqual(kb[0][0]["callback_data"], f"cfm:accept:{row_id}")
+            self.assertEqual(kb[0][1]["callback_data"], f"cfm:cancel:{row_id}")
+            # 提示词里带上了帖子正文、评论与分类
+            prompt = llm.prompts[0]["prompt"]
+            self.assertIn("模拟帖子正文", prompt)
+            self.assertIn("止损位是不是写错了", prompt)
+            self.assertIn("correction", prompt)
+            # 还没发送，只是保存了 pending + 草稿
+            pending = json.loads(dbmod.get_setting(conn, "tg_pending_reply"))
+            self.assertEqual(pending["comment_id"], "CMT-1")
+            self.assertEqual(pending["reply"], "谢谢提醒，这个止损位我回头核对一下原文，确认后更新。")
+            row = conn.execute("SELECT * FROM comments WHERE id=?", (row_id,)).fetchone()
+            self.assertEqual(row["reply_status"], "draft")
+            self.assertEqual(row["action"], "needs_human")
+
+            runner = _FakeCommentRunner()
+            out2 = tg_bot_mod._route_message(conn, cfg, "/accept", runner=runner)
+            self.assertIn("✅ 已回复 读者甲", out2)
+            self.assertEqual(dbmod.get_setting(conn, "tg_pending_reply"), "")
+            row = conn.execute("SELECT * FROM comments WHERE id=?", (row_id,)).fetchone()
+            self.assertEqual(row["action"], "replied")
+            self.assertEqual(row["reply_status"], "sent")
+            self.assertEqual(row["reply_text"], "谢谢提醒，这个止损位我回头核对一下原文，确认后更新。")
+            self.assertEqual(len(runner.calls), 1)
+            cmd = runner.calls[0]
+            self.assertIn("comment", cmd)
+            self.assertIn("C-AI-1", cmd)
+            self.assertIn("--reply-to", cmd)
+            self.assertIn("CMT-1", cmd)
+            self.assertIn("--yes", cmd)
+
+            # 已回复的评论不再允许重新生成
+            out3 = tg_bot_mod._route_message(conn, cfg, "/ai CMT-1", llm=llm)
+            self.assertIn("已回复过", out3)
+
+    def test_ai_cancel_and_accept_without_pending(self):
+        with temp_env() as (root, cfg, conn):
+            _pid, row_id = self._seed_post_comment(conn, "2")
+            out0 = tg_bot_mod._route_message(conn, cfg, "/accept")
+            self.assertIn("当前没有待确认的回复", out0)
+            llm = _AiLLM({"analysis": "正常讨论", "reply": "谢谢认同。"})
+            out = tg_bot_mod._route_message(conn, cfg, "/ai CMT-2", llm=llm)
+            self.assertIn("将要回复 读者甲，内容为：谢谢认同。", out)
+            out2 = tg_bot_mod._route_message(conn, cfg, "/cancel")
+            self.assertIn("已取消", out2)
+            self.assertEqual(dbmod.get_setting(conn, "tg_pending_reply"), "")
+            row = conn.execute("SELECT * FROM comments WHERE id=?", (row_id,)).fetchone()
+            self.assertNotEqual(row["action"], "replied")
+
+    def test_ai_accept_failure_keeps_pending(self):
+        with temp_env() as (root, cfg, conn):
+            _pid, row_id = self._seed_post_comment(conn, "3")
+            llm = _AiLLM({"analysis": "纠错", "reply": "我再核对一下数据。"})
+            tg_bot_mod._route_message(conn, cfg, "/ai CMT-3", llm=llm)
+            runner = _FakeCommentRunner(rc=1, stdout="error happened")
+            out = tg_bot_mod._route_message(conn, cfg, "/accept", runner=runner)
+            self.assertIn("❌ 回复发送失败", out)
+            self.assertTrue(dbmod.get_setting(conn, "tg_pending_reply"))
+            row = conn.execute("SELECT * FROM comments WHERE id=?", (row_id,)).fetchone()
+            self.assertEqual(row["reply_status"], "failed")
+            self.assertNotEqual(row["action"], "replied")
+
+    def test_ai_on_pending_reply_comment_moves_to_manual_confirm(self):
+        with temp_env() as (root, cfg, conn):
+            _pid, row_id = self._seed_post_comment(conn, "5")
+            conn.execute(
+                "UPDATE comments SET action='pending_reply', reply_status='queued', "
+                "planned_reply_at='2026-12-25T10:30:00+08:00', reply_text='旧的自动回复' WHERE id=?",
+                (row_id,),
+            )
+            conn.commit()
+            llm = _AiLLM({"analysis": "正常讨论", "reply": "新的 AI 回复建议。"})
+            out = tg_bot_mod._route_message(conn, cfg, "/ai CMT-5", llm=llm)
+            self.assertIn("将要回复 读者甲，内容为：新的 AI 回复建议。", out)
+            row = conn.execute("SELECT * FROM comments WHERE id=?", (row_id,)).fetchone()
+            self.assertEqual(row["action"], "needs_human")
+            self.assertIsNone(row["planned_reply_at"])
+            self.assertEqual(row["reply_status"], "draft")
+            self.assertEqual(row["reply_text"], "新的 AI 回复建议。")
+
+    def test_ai_without_llm_and_comments_hint(self):
+        with temp_env() as (root, cfg, conn):
+            _pid, _rid = self._seed_post_comment(conn, "4")
+            out = tg_bot_mod._route_message(conn, cfg, "/ai CMT-4")
+            self.assertIn("未启用 LLM", out)
+            self.assertIn("/ai", tg_bot_mod._build_comments_text(conn))
+
+
+class TestCommentSyncSchedule(unittest.TestCase):
+    def test_pick_due_comment_sync_label_schedule_and_cutoff(self):
+        pub = "2026-12-25T09:00:00+08:00"
+        pick = metrics_mod.pick_due_comment_sync_label
+        self.assertIsNone(pick(pub, "2026-12-25T09:09:00+08:00", []))
+        self.assertEqual(pick(pub, "2026-12-25T09:10:00+08:00", []), "10m")
+        self.assertIsNone(pick(pub, "2026-12-25T09:19:00+08:00", ["10m"]))
+        self.assertEqual(pick(pub, "2026-12-25T09:20:00+08:00", ["10m"]), "20m")
+        self.assertEqual(pick(pub, "2026-12-25T10:00:00+08:00", ["10m", "20m"]), "1h")
+        self.assertEqual(pick(pub, "2026-12-25T11:00:00+08:00", ["10m", "20m", "1h"]), "2h")
+        self.assertEqual(pick(pub, "2026-12-25T14:00:00+08:00", ["10m", "20m", "1h", "2h"]), "5h")
+        self.assertEqual(pick(pub, "2026-12-25T17:00:00+08:00", ["10m", "20m", "1h", "2h", "5h"]), "8h")
+        self.assertEqual(
+            pick(pub, "2026-12-26T09:00:00+08:00", ["10m", "20m", "1h", "2h", "5h", "8h"]), "24h"
+        )
+        # 24h 档后留 1 小时宽限（2 分钟 tick 抖动不错过）；超过 25h 后不再抓评论
+        self.assertEqual(
+            pick(pub, "2026-12-26T09:30:00+08:00", ["10m", "20m", "1h", "2h", "5h", "8h"]), "24h"
+        )
+        self.assertIsNone(pick(pub, "2026-12-26T10:01:00+08:00", ["10m", "20m", "1h", "2h", "5h", "8h"]))
+        self.assertIsNone(
+            pick(pub, "2026-12-27T09:00:00+08:00", ["10m", "20m", "1h", "2h", "5h", "8h", "24h"])
+        )
+
+    def test_run_comment_sync_labels_and_no_rescan(self):
+        with temp_env() as (root, cfg, conn):
+            insert_post(
+                conn, post_date="2026-12-25", status="published",
+                actual_at="2026-12-25T09:00:00+08:00", content_id="CS1",
+                final_text="帖子正文",
+            )
+            calls = []
+
+            class FakeApi:
+                def comments(self, content_id, **kwargs):
+                    calls.append(content_id)
+                    return {
+                        "commentList": [
+                            {"commentId": "cmt1", "userName": "甲", "comment": "写得好"},
+                        ],
+                        "nextCursor": None,
+                    }
+
+            api = FakeApi()
+            r1 = metrics_mod.run_comment_sync(
+                conn, cfg, api_client=api, now="2026-12-25T09:11:00+08:00"
+            )
+            self.assertEqual(r1["status"], "ok")
+            self.assertEqual(r1["synced"], 1)
+            self.assertEqual(r1["labels"], {"10m": 1})
+            self.assertEqual(r1["comments_added"], 1)
+            self.assertEqual(calls, ["CS1"])
+            # 同一档位不重复抓
+            r2 = metrics_mod.run_comment_sync(
+                conn, cfg, api_client=api, now="2026-12-25T09:12:00+08:00"
+            )
+            self.assertEqual(r2["synced"], 0)
+            self.assertEqual(calls, ["CS1"])
+            # 到 20m 档再抓一次
+            r3 = metrics_mod.run_comment_sync(
+                conn, cfg, api_client=api, now="2026-12-25T09:21:00+08:00"
+            )
+            self.assertEqual(r3["synced"], 1)
+            self.assertEqual(r3["labels"], {"20m": 1})
+            self.assertEqual(dbmod.get_comment_sync_labels(conn, "CS1"), ["10m", "20m"])
+            # 超过 24h 不再抓
+            r4 = metrics_mod.run_comment_sync(
+                conn, cfg, api_client=api, now="2026-12-27T10:00:00+08:00"
+            )
+            self.assertEqual(r4["synced"], 0)
+            self.assertEqual(len(calls), 2)
+            # metrics 默认不抓评论时不会影响评论同步档位（保持 20m 后续仍有 1h 档）
+            self.assertEqual(
+                metrics_mod.pick_due_comment_sync_label(
+                    "2026-12-25T09:00:00+08:00", "2026-12-25T10:00:00+08:00",
+                    dbmod.get_comment_sync_labels(conn, "CS1"),
+                ),
+                "1h",
+            )
+
+
+class _BtnClient:
+    def __init__(self, updates):
+        self.token = "123:abc"
+        self.updates = list(updates)
+        self.sent = []
+        self.answers = []
+
+    def is_configured(self):
+        return True
+
+    def get_updates(self, offset=None, timeout=25):
+        return list(self.updates)
+
+    def send_message(self, text, chat_id=None, disable_notification=False, reply_markup=None):
+        self.sent.append({"text": text, "chat_id": chat_id, "reply_markup": reply_markup})
+        return {"message_id": 1}
+
+    def answer_callback_query(self, callback_query_id, text=None, show_alert=False):
+        self.answers.append(callback_query_id)
+        return True
+
+    def edit_message_reply_markup(self, chat_id, message_id, reply_markup=None):
+        self.edits = getattr(self, "edits", [])
+        self.edits.append((chat_id, message_id))
+        return True
+
+
+class TestCommentBatchButtons(unittest.TestCase):
+    CHAT = "456"
+
+    def _seed(self, conn, suffix="1", author="读者甲", text="写得不错，支持一下", cls="normal"):
+        pid = insert_post(
+            conn, post_date="2026-12-25", status="published", content_id=f"CB-{suffix}",
+            final_text="帖子正文：BTC 47,000 附近震荡。", summary="BTC 盘面",
+        )
+        cur = conn.execute(
+            "INSERT INTO comments(content_id, comment_id, author_name, text, comment_time, "
+            "classification, action, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?)",
+            (f"CB-{suffix}", f"CMTB-{suffix}", author, text, "2026-12-25T10:00:00+08:00",
+             cls, "needs_human", "2026-12-25T10:01:00+08:00", "2026-12-25T10:01:00+08:00"),
+        )
+        conn.commit()
+        return pid, int(cur.lastrowid)
+
+    def test_build_notification_blocks_and_buttons(self):
+        with temp_env() as (root, cfg, conn):
+            _p1, id1 = self._seed(conn, "1", "读者甲", "止损位写错了", "correction")
+            _p2, id2 = self._seed(conn, "2", "读者乙", "写得挺实在", "normal")
+            text, markup = replies_mod.build_comment_notification(conn, [id1, id2])
+            self.assertIn("新评论（2 条）", text)
+            self.assertIn("① 读者甲", text)
+            self.assertIn("correction", text)
+            self.assertIn("② 读者乙", text)
+            self.assertIn("normal", text)
+            self.assertIn("CMTB-1", text)
+            self.assertIn("帖子 #", text)
+            kb = markup["inline_keyboard"]
+            self.assertEqual(len(kb), 2)
+            self.assertEqual(len(kb[0]), 3)
+            self.assertEqual(kb[0][0]["callback_data"], f"cmt:ai:{id1}")
+            self.assertEqual(kb[0][1]["callback_data"], f"cmt:ignore:{id1}")
+            self.assertEqual(kb[0][2]["callback_data"], f"cmt:reply:{id1}")
+            self.assertEqual(kb[1][0]["callback_data"], f"cmt:ai:{id2}")
+            # 未配置 TG 时安全跳过
+            r = replies_mod.send_comment_notifications(conn, cfg, [id1, id2])
+            self.assertEqual(r["status"], "skipped")
+
+    def test_confirm_buttons_accept_and_cancel_work_without_typing_commands(self):
+        with temp_env(env={"TG_BOT_TOKEN": "123:abc", "TG_CHAT_ID": "456"}) as (root, cfg, conn):
+            _p1, rid1 = self._seed(conn, "1")
+            _p2, rid2 = self._seed(conn, "2")
+            llm = _AiLLM({"analysis": "正常回应。", "reply": "谢谢支持，一起关注后续变化。"})
+            # 点「AI回复」→ 收到的确认消息本身要带「确认发送/取消」按钮
+            c1 = _BtnClient([{
+                "update_id": 8101,
+                "callback_query": {"id": "cb-ai1", "data": f"cmt:ai:{rid1}",
+                                   "message": {"message_id": 30, "chat": {"id": self.CHAT}}},
+            }])
+            tg_bot_mod.run_once(conn, cfg, client=c1, llm=llm)
+            confirm = c1.sent[0]
+            self.assertIn("将要回复 读者甲，内容为：谢谢支持，一起关注后续变化。", confirm["text"])
+            kb = confirm["reply_markup"]["inline_keyboard"]
+            self.assertEqual(kb[0][0]["callback_data"], f"cfm:accept:{rid1}")
+            self.assertEqual(kb[0][1]["callback_data"], f"cfm:cancel:{rid1}")
+
+            # 点「确认发送」按钮 → 真正回复（假 runner），并移除原消息按钮
+            runner = _FakeCommentRunner()
+            c2 = _BtnClient([{
+                "update_id": 8102,
+                "callback_query": {"id": "cb-ok", "data": f"cfm:accept:{rid1}",
+                                   "message": {"message_id": 30, "chat": {"id": self.CHAT}}},
+            }])
+            tg_bot_mod.run_once(conn, cfg, client=c2, llm=llm, runner=runner)
+            self.assertIn("✅ 已回复 读者甲", c2.sent[0]["text"])
+            self.assertEqual(len(runner.calls), 1)
+            self.assertEqual(c2.edits, [(self.CHAT, 30)])
+            self.assertEqual(dbmod.get_setting(conn, "tg_pending_reply"), "")
+
+            # 另一条：AI回复 → 点「取消」按钮 → 不发送、清 pending、移除按钮
+            c3 = _BtnClient([{
+                "update_id": 8103,
+                "callback_query": {"id": "cb-ai2", "data": f"cmt:ai:{rid2}",
+                                   "message": {"message_id": 31, "chat": {"id": self.CHAT}}},
+            }])
+            tg_bot_mod.run_once(conn, cfg, client=c3, llm=llm)
+            c4 = _BtnClient([{
+                "update_id": 8104,
+                "callback_query": {"id": "cb-cancel", "data": f"cfm:cancel:{rid2}",
+                                   "message": {"message_id": 31, "chat": {"id": self.CHAT}}},
+            }])
+            tg_bot_mod.run_once(conn, cfg, client=c4, llm=llm, runner=runner)
+            self.assertIn("已取消待发送回复", c4.sent[0]["text"])
+            self.assertEqual(c4.edits, [(self.CHAT, 31)])
+            self.assertEqual(dbmod.get_setting(conn, "tg_pending_reply"), "")
+            self.assertEqual(len(runner.calls), 1)  # 取消不发送
+            row2 = conn.execute("SELECT action, reply_status FROM comments WHERE id=?", (rid2,)).fetchone()
+            self.assertNotEqual(row2["reply_status"], "sent")
+
+    def test_comments_command_has_buttons_and_menu_keyboard(self):
+        with temp_env() as (root, cfg, conn):
+            _p1, rid1 = self._seed(conn, "1")
+            out = tg_bot_mod._route_message(conn, cfg, "/comments")
+            self.assertIn("待人工处理的评论", out)
+            kb = out.reply_markup["inline_keyboard"]
+            self.assertEqual(len(kb), 1)
+            self.assertEqual([b["text"].split()[1] for b in kb[0]], ["AI回复", "忽略", "评论"])
+            self.assertEqual(kb[0][0]["callback_data"], f"cmt:ai:{rid1}")
+
+            menu = tg_bot_mod._route_message(conn, cfg, "/menu")
+            mk = menu.reply_markup["keyboard"]
+            labels = [b["text"] for row in mk for b in row]
+            for label in ("状态", "今日", "评论", "健康", "暂停", "恢复"):
+                self.assertIn(label, labels)
+            self.assertTrue(menu.reply_markup["is_persistent"])
+            # 底部按钮发出的中文快捷词可路由
+            self.assertIn("待人工处理的评论", tg_bot_mod._route_message(conn, cfg, "评论"))
+
+    def test_manual_input_confirm_is_also_buttons(self):
+        with temp_env(env={"TG_BOT_TOKEN": "123:abc", "TG_CHAT_ID": "456"}) as (root, cfg, conn):
+            _p1, rid = self._seed(conn, "1")
+            tg_bot_mod._route_message(conn, cfg, f"/ai CMTB-1", llm=_AiLLM({"analysis": "x", "reply": "y"}))
+            dbmod.set_setting(conn, "tg_pending_reply", "")
+            # 模拟点「评论」按钮后进入手动输入
+            out0 = tg_bot_mod._handle_callback_query(conn, cfg, f"cmt:reply:{rid}")
+            self.assertIn("请直接发送要回复 读者甲 的文字", out0)
+            out = tg_bot_mod._route_message(conn, cfg, "我也在关注这个位置。")
+            self.assertIn("将要回复 读者甲，内容为：我也在关注这个位置。", out)
+            kb = out.reply_markup["inline_keyboard"]
+            self.assertEqual(kb[0][0]["callback_data"], f"cfm:accept:{rid}")
+            self.assertEqual(kb[0][1]["callback_data"], f"cfm:cancel:{rid}")
+            # 手动输入状态下点底部「状态」按钮不会被误当回复文本
+            out_status = tg_bot_mod._route_message(conn, cfg, "状态")
+            self.assertIn("自动化状态", out_status)
+
+    def test_callback_ai_ignore_and_manual_input_flow(self):
+        with temp_env(env={"TG_BOT_TOKEN": "123:abc", "TG_CHAT_ID": "456"}) as (root, cfg, conn):
+            _p1, rid1 = self._seed(conn, "1")
+            _p2, rid2 = self._seed(conn, "2", "读者乙", "加我微信带你稳赚", "spam")
+            _p3, rid3 = self._seed(conn, "3", "读者丙", "你怎么看 ETH？", "normal")
+            llm = _AiLLM({"analysis": "读者在交流，正常回应即可。", "reply": "谢谢支持，一起关注盘面变化。"})
+            # 点击「AI回复」按钮
+            c1 = _BtnClient([{
+                "update_id": 8001,
+                "callback_query": {"id": "cb-ai", "data": f"cmt:ai:{rid1}",
+                                   "message": {"message_id": 10, "chat": {"id": self.CHAT}}},
+            }])
+            r1 = tg_bot_mod.run_once(conn, cfg, client=c1, llm=llm)
+            self.assertEqual(r1["handled"], 1)
+            self.assertEqual(c1.answers, ["cb-ai"])
+            self.assertIn("将要回复 读者甲，内容为：谢谢支持，一起关注盘面变化。", c1.sent[0]["text"])
+            self.assertTrue(dbmod.get_setting(conn, "tg_pending_reply"))
+
+            # 点击「忽略」按钮
+            c2 = _BtnClient([{
+                "update_id": 8002,
+                "callback_query": {"id": "cb-ign", "data": f"cmt:ignore:{rid2}",
+                                   "message": {"message_id": 11, "chat": {"id": self.CHAT}}},
+            }])
+            tg_bot_mod.run_once(conn, cfg, client=c2, llm=llm)
+            self.assertIn("已忽略评论", c2.sent[0]["text"])
+            row2 = conn.execute("SELECT action FROM comments WHERE id=?", (rid2,)).fetchone()
+            self.assertEqual(row2["action"], "ignored")
+
+            # 点击「评论」按钮 → 下一条文字作为手动回复输入 → 先确认再 /accept
+            c3 = _BtnClient([{
+                "update_id": 8003,
+                "callback_query": {"id": "cb-rep", "data": f"cmt:reply:{rid3}",
+                                   "message": {"message_id": 12, "chat": {"id": self.CHAT}}},
+            }])
+            tg_bot_mod.run_once(conn, cfg, client=c3, llm=llm)
+            self.assertIn("请直接发送要回复 读者丙 的文字", c3.sent[0]["text"])
+            c4 = _BtnClient([{
+                "update_id": 8004,
+                "message": {"message_id": 13, "chat": {"id": self.CHAT}, "text": "ETH 我还在等 1,500 附近。"},
+            }])
+            tg_bot_mod.run_once(conn, cfg, client=c4, llm=llm)
+            self.assertIn("将要回复 读者丙，内容为：ETH 我还在等 1,500 附近。", c4.sent[0]["text"])
+            runner = _FakeCommentRunner()
+            c5 = _BtnClient([{
+                "update_id": 8005,
+                "message": {"message_id": 14, "chat": {"id": self.CHAT}, "text": "/accept"},
+            }])
+            tg_bot_mod.run_once(conn, cfg, client=c5, llm=llm, runner=runner)
+            self.assertIn("✅ 已回复 读者丙", c5.sent[0]["text"])
+            row3 = conn.execute("SELECT action, reply_status FROM comments WHERE id=?", (rid3,)).fetchone()
+            self.assertEqual(row3["action"], "replied")
+            self.assertEqual(row3["reply_status"], "sent")
+            self.assertEqual(len(runner.calls), 1)
+
+
+class TestTodayViewButtonsAndFormatting(unittest.TestCase):
+    def test_today_reply_has_view_buttons_and_post_detail(self):
+        with temp_env() as (root, cfg, conn):
+            today = datetime.now().strftime("%Y-%m-%d")
+            p1 = insert_post(
+                conn, post_date=today, status="planned",
+                target_at=f"{today}T09:30:00+08:00", summary="第一篇计划 A < B & C",
+            )
+            p2 = insert_post(
+                conn, post_date=today, status="ready",
+                target_at=f"{today}T11:05:00+08:00", summary="第二篇待发",
+                final_text="这是第二篇完整正文。\n\n⚠️ 个人观点，不构成投资建议，盈亏自负。",
+                has_images=1, image_paths_json='["a.png", "b.png"]',
+            )
+            p3 = insert_post(
+                conn, post_date=today, status="published",
+                actual_at=f"{today}T08:00:00+08:00", summary="第三篇已发",
+                final_text="已发正文内容", content_id="C-PUB-1",
+            )
+            reply = tg_bot_mod._route_message(conn, cfg, "/today")
+            self.assertEqual(getattr(reply, "parse_mode", None), "HTML")
+            text = str(reply)
+            self.assertIn(f"今日 {today}", text)
+            self.assertIn("已排期（2）", text)
+            self.assertIn("已发布（1）", text)
+            self.assertIn("第一篇计划 A &lt; B &amp; C", text)
+            self.assertIn("第二篇待发", text)
+            self.assertIn("第三篇已发", text)
+            self.assertIn("contentId=C-PUB-1", text)
+            self.assertIn("━━━━━━━━━━━━", text)
+            kb = reply.reply_markup["inline_keyboard"]
+            buttons = [b for row in kb for b in row]
+            self.assertEqual(
+                [b["text"] for b in buttons], ["查看正文 1", "查看正文 2", "查看正文 3"]
+            )
+            self.assertEqual(
+                [b["callback_data"] for b in buttons],
+                [f"post:view:{p1}", f"post:view:{p2}", f"post:view:{p3}"],
+            )
+
+            # 查看正文 1（planned，还没生成正文）
+            d1 = tg_bot_mod._handle_callback_query(conn, cfg, f"post:view:{p1}")
+            self.assertEqual(getattr(d1, "parse_mode", None), "HTML")
+            self.assertIn(f"帖子 #{p1}", d1)
+            self.assertIn("已排期", d1)
+            self.assertIn("正文尚未生成", d1)
+            self.assertIn("第一篇计划 A &lt; B &amp; C", d1)
+            back_btns = [b for row in d1.reply_markup["inline_keyboard"] for b in row]
+            self.assertEqual(back_btns[0]["callback_data"], "today:show")
+
+            # 查看正文 2（ready，有 final_text + 2 张图）
+            d2 = str(tg_bot_mod._handle_callback_query(conn, cfg, f"post:view:{p2}"))
+            self.assertIn("这是第二篇完整正文。", d2)
+            self.assertIn("配图：2 张", d2)
+            self.assertIn("待发布", d2)
+
+            # 查看正文 3（published）
+            d3 = str(tg_bot_mod._handle_callback_query(conn, cfg, f"post:view:{p3}"))
+            self.assertIn("已发正文内容", d3)
+            self.assertIn("C-PUB-1", d3)
+            self.assertIn("已发布", d3)
+
+            # 返回今日列表按钮
+            back = tg_bot_mod._handle_callback_query(conn, cfg, "today:show")
+            self.assertIn("已排期（2）", str(back))
+            self.assertTrue(back.reply_markup["inline_keyboard"])
+
+    def test_status_and_health_replies_use_html_layout(self):
+        with temp_env() as (root, cfg, conn):
+            status = tg_bot_mod._route_message(conn, cfg, "/status")
+            self.assertEqual(getattr(status, "parse_mode", None), "HTML")
+            self.assertIn("<b>自动化状态</b>", status)
+            self.assertIn("━━━━━━━━━━━━", status)
+            self.assertIn("暂停：否", status)
+
+            health_runner = lambda c, cfg_: {
+                "status": "ok",
+                "checks": [{"name": "proxy_api", "status": "ok", "detail": "正常 <ok>"}],
+            }
+            health = tg_bot_mod._run_health_command(conn, cfg, health_runner=health_runner)
+            self.assertEqual(getattr(health, "parse_mode", None), "HTML")
+            self.assertIn("健康检查结果：ok", health)
+            self.assertIn("正常 &lt;ok&gt;", health)
+
+    def test_send_bot_reply_passes_parse_mode_and_markup(self):
+        captured = {}
+
+        class Client:
+            def send_message(self, text, chat_id=None, **kwargs):
+                captured.update(kwargs)
+                return {"message_id": 1}
+
+        reply = tg_bot_mod.BotReply(
+            "<b>x</b>", {"inline_keyboard": [[{"text": "a", "callback_data": "b"}]]},
+            parse_mode="HTML",
+        )
+        tg_bot_mod._send_bot_reply(Client(), reply, "456")
+        self.assertEqual(captured.get("parse_mode"), "HTML")
+        self.assertIn("inline_keyboard", captured.get("reply_markup") or {})
+
+    def test_comment_notification_sends_html(self):
+        with temp_env() as (root, cfg, conn):
+            pid = insert_post(
+                conn, post_date="2026-12-25", status="published", content_id="HTML-1",
+                final_text="帖子正文", summary="帖子摘要",
+            )
+            cur = conn.execute(
+                "INSERT INTO comments(content_id, comment_id, author_name, text, comment_time, "
+                "classification, action, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?)",
+                ("HTML-1", "CMT-HTML", "读者<甲>", "内容 <b> 不是标签", "2026-12-25T10:00:00+08:00",
+                 "normal", "needs_human", "2026-12-25T10:01:00+08:00", "2026-12-25T10:01:00+08:00"),
+            )
+            conn.commit()
+            self.assertEqual(pid, 1)
+
+            class FakeClient:
+                def __init__(self):
+                    self.calls = []
+
+                def send_message(self, text, **kwargs):
+                    self.calls.append((text, kwargs))
+                    return {"message_id": 2}
+
+            client = FakeClient()
+            res = replies_mod.send_comment_notifications(conn, cfg, [int(cur.lastrowid)], client=client)
+            self.assertEqual(res["status"], "ok")
+            text, kwargs = client.calls[0]
+            self.assertEqual(kwargs.get("parse_mode"), "HTML")
+            self.assertIn("新评论（1 条）", text)
+            self.assertIn("读者&lt;甲&gt;", text)
+            self.assertIn("内容 &lt;b&gt; 不是标签", text)
+            self.assertIn("reply_markup", kwargs)
+
+
+if __name__ == "__main__":
+    unittest.main()

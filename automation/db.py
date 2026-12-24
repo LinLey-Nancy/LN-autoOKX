@@ -210,8 +210,21 @@ CREATE INDEX IF NOT EXISTS idx_alerts_dedupe_key ON alerts(dedupe_key, created_a
 CREATE INDEX IF NOT EXISTS idx_alerts_sent_status ON alerts(sent_status);
 """
 
+_SCHEMA_V2 = """
+CREATE TABLE IF NOT EXISTS comment_syncs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    content_id TEXT NOT NULL,
+    age_label TEXT NOT NULL,
+    synced_at TEXT NOT NULL,
+    UNIQUE (content_id, age_label)
+);
+
+CREATE INDEX IF NOT EXISTS idx_comment_syncs_content ON comment_syncs(content_id);
+"""
+
 MIGRATIONS = [
     (1, _SCHEMA_V1),
+    (2, _SCHEMA_V2),
 ]
 
 
@@ -549,6 +562,31 @@ def get_metric_labels(conn: sqlite3.Connection, content_id: Union[str, int]) -> 
         (str(content_id),),
     ).fetchall()
     return [r["snapshot_label"] for r in rows]
+
+
+def get_comment_sync_labels(conn: sqlite3.Connection, content_id: Union[str, int]) -> List[str]:
+    """返回某帖子已完成过的评论同步档位（10m/20m/1h/2h/5h/8h/24h）。"""
+    rows = conn.execute(
+        "SELECT age_label FROM comment_syncs WHERE content_id = ?",
+        (str(content_id),),
+    ).fetchall()
+    return [r["age_label"] for r in rows]
+
+
+def add_comment_sync(
+    conn: sqlite3.Connection,
+    content_id: Union[str, int],
+    age_label: str,
+    *,
+    synced_at: Any = None,
+    tz_name: Optional[str] = None,
+) -> None:
+    """记录某帖子已完成某个评论同步档位（幂等）。"""
+    conn.execute(
+        "INSERT OR IGNORE INTO comment_syncs(content_id, age_label, synced_at) VALUES (?, ?, ?)",
+        (str(content_id), str(age_label), _ts(synced_at, tz_name)),
+    )
+    conn.commit()
 
 
 # ---------------------------------------------------------------------------

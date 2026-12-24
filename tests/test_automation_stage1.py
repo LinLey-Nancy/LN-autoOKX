@@ -83,7 +83,7 @@ class TestConfig(unittest.TestCase):
                     'OKX_PROXY="http://127.0.0.1:9999"',
                     "export OKX_TZ='Asia/Tokyo'",
                     "OKX_AUTHOR_ID=111222",
-                    "DASHBOARD_PORT=9000",
+                    "OKX_TZ_EXTRA=9000",
                     "EMPTY_VALUE=",
                     'QUOTED="a # b"',
                     "INLINE=value # 行内注释",
@@ -110,7 +110,6 @@ class TestConfig(unittest.TestCase):
             self.assertEqual(cfg.okx_proxy, "http://already:1")
             self.assertEqual(cfg.tz, "Asia/Tokyo")
             self.assertEqual(cfg.author_id, "111222")
-            self.assertEqual(cfg.dashboard_port, 9000)
 
     def test_config_defaults_and_ensure_dirs(self):
         with tempfile.TemporaryDirectory() as td:
@@ -124,8 +123,6 @@ class TestConfig(unittest.TestCase):
             self.assertEqual(cfg.cdp_url, "http://127.0.0.1:9333")
             self.assertEqual(cfg.tz, "Asia/Shanghai")
             self.assertEqual(cfg.author_id, "913845612310216704")
-            self.assertEqual(cfg.dashboard_host, "127.0.0.1")
-            self.assertEqual(cfg.dashboard_port, 8787)
             self.assertEqual(cfg.llm_backend, "claude_cli")
             self.assertEqual(cfg.claude_bin, "claude")
             self.assertEqual(cfg.tg_bot_token, "")
@@ -180,13 +177,13 @@ class TestDatabase(unittest.TestCase):
         }
         for name in (
             "schema_version", "posts", "step_runs", "post_metrics", "comments",
-            "topics", "materials", "system_health", "settings", "alerts",
+            "comment_syncs", "topics", "materials", "system_health", "settings", "alerts",
         ):
             self.assertIn(name, tables)
 
-        self.assertEqual(dbmod.migrate(self.conn), 1)
+        self.assertEqual(dbmod.migrate(self.conn), 2)
         self.assertEqual(
-            self.conn.execute("SELECT COUNT(*) FROM schema_version").fetchone()[0], 1
+            self.conn.execute("SELECT COUNT(*) FROM schema_version").fetchone()[0], 2
         )
 
         # 外键约束生效
@@ -224,24 +221,24 @@ class TestDatabase(unittest.TestCase):
     def test_alert_dedupe_cooldown(self):
         t0 = datetime(2026, 12, 24, 10, 0, 0, tzinfo=TZ8)
         id1 = dbmod.enqueue_alert(
-            self.conn, "k1", "warn", "标题", "内容", "dashboard",
+            self.conn, "k1", "warn", "标题", "内容", "telegram",
             cooldown_sec=3600, now=t0,
         )
         self.assertIsNotNone(id1)
         id2 = dbmod.enqueue_alert(
-            self.conn, "k1", "warn", "标题", "内容", "dashboard",
+            self.conn, "k1", "warn", "标题", "内容", "telegram",
             cooldown_sec=3600, now=t0 + timedelta(seconds=600),
         )
         self.assertIsNone(id2)
         self.assertEqual(self.conn.execute("SELECT COUNT(*) FROM alerts").fetchone()[0], 1)
 
         id3 = dbmod.enqueue_alert(
-            self.conn, "k1", "warn", "标题", "内容", "dashboard",
+            self.conn, "k1", "warn", "标题", "内容", "telegram",
             cooldown_sec=3600, now=t0 + timedelta(seconds=4000),
         )
         self.assertIsNotNone(id3)
         id4 = dbmod.enqueue_alert(
-            self.conn, "k2", "error", "另一个", "内容2", "dashboard",
+            self.conn, "k2", "error", "另一个", "内容2", "telegram",
             cooldown_sec=3600, now=t0 + timedelta(seconds=10),
         )
         self.assertIsNotNone(id4)

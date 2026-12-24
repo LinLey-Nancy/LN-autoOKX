@@ -22,6 +22,7 @@ from datetime import datetime, timedelta
 from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
 from . import db as dbmod
+from . import prompts_loader
 from .config import Config, get_tz, now_iso, parse_datetime, to_iso
 from .rules import normalize_ending
 
@@ -29,11 +30,8 @@ STEP_DIGEST = "digest"
 MAX_MEMO_CHARS = 600
 METRIC_PRIORITY_LABELS = ("72h", "24h")
 
-DIGEST_SYSTEM = (
-    "你是 OKX 星球账号的复盘编辑。只依据给定的真实统计数据写简体中文复盘备忘，不编造任何数字。"
-    "输出 3 段短要点（总字数不超过 600 字）：① 什么表现更好；② 什么该减少；"
-    "③ 明天选题与写法调整建议。语气像给交易者自己的操作笔记，不要 markdown 标题、不要代码围栏。"
-)
+# 提示词已拆到 automation/prompts/*.md；保留模块级常量作为向后兼容别名。
+DIGEST_SYSTEM = prompts_loader.load_prompt("digest_summary_system")
 
 TIME_SLOTS: Tuple[Tuple[str, int, int], ...] = (
     ("00-05", 0, 5),
@@ -398,6 +396,7 @@ def _build_llm_prompt(
     by_hour: Dict[str, Any],
     anti_bot: Dict[str, Any],
     samples: List[Dict[str, Any]],
+    config: Optional[Config] = None,
 ) -> str:
     payload = {
         "date": date_str,
@@ -409,11 +408,10 @@ def _build_llm_prompt(
         "anti_bot": anti_bot,
         "samples": _samples_for_prompt(samples),
     }
-    return (
-        "请基于下面的近 N 天发帖统计生成复盘备忘（简体中文，≤600 字，分 3 段短要点）：\n"
-        "① 什么表现更好；② 什么该减少；③ 明天选题与写法调整建议。\n"
-        "只引用给定数据，不要编造未提供的数字。\n\n"
-        + json.dumps(payload, ensure_ascii=False, default=str)
+    return prompts_loader.render_prompt(
+        "digest_summary_user",
+        {"payload_json": json.dumps(payload, ensure_ascii=False, default=str)},
+        config=config,
     )
 
 
@@ -561,9 +559,10 @@ def build_digest(
         try:
             prompt = _build_llm_prompt(
                 date_str, days_int, overall, by_format, by_images,
-                by_hour, anti_bot, samples,
+                by_hour, anti_bot, samples, config=config,
             )
-            res = _call_llm_text(llm, prompt, DIGEST_SYSTEM, "max")
+            digest_system = prompts_loader.load_prompt("digest_summary_system", config)
+            res = _call_llm_text(llm, prompt, digest_system, "max")
             raw_text = getattr(res, "text", res)
             candidate = _clip_memo(raw_text)
             if candidate.strip():

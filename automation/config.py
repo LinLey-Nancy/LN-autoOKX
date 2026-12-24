@@ -22,8 +22,6 @@ DEFAULT_OKX_PROXY = "http://127.0.0.1:7897"
 DEFAULT_CDP_URL = "http://127.0.0.1:9333"
 DEFAULT_TZ = "Asia/Shanghai"
 DEFAULT_AUTHOR_ID = "913845612310216704"
-DEFAULT_DASHBOARD_HOST = "127.0.0.1"
-DEFAULT_DASHBOARD_PORT = 8787
 DEFAULT_LLM_BACKEND = "claude_cli"
 DEFAULT_CLAUDE_BIN = "claude"
 DEFAULT_CLAUDE_EFFORT = "max"
@@ -226,8 +224,6 @@ class Config:
     cdp_url: str = DEFAULT_CDP_URL
     tz: str = DEFAULT_TZ
     author_id: str = DEFAULT_AUTHOR_ID
-    dashboard_host: str = DEFAULT_DASHBOARD_HOST
-    dashboard_port: int = DEFAULT_DASHBOARD_PORT
     llm_backend: str = DEFAULT_LLM_BACKEND
     claude_bin: str = DEFAULT_CLAUDE_BIN
     tg_bot_token: str = field(default="", repr=False)
@@ -242,6 +238,11 @@ class Config:
     # 阶段 3：Telegram 双向 Bot
     tg_bot_enabled: str = "0"
     tg_poll_timeout_sec: int = DEFAULT_TG_POLL_TIMEOUT_SEC
+    # 阶段 6：提示词目录与自动截图（均为可选配置，保留既有默认行为）
+    prompts_dir: Optional[Path] = None
+    capture_enabled: str = "1"
+    capture_owner: str = "claude"
+    capture_auto_stop_chrome: str = "1"
 
     def __post_init__(self) -> None:
         self.root_dir = Path(self.root_dir)
@@ -257,6 +258,10 @@ class Config:
             self.log_dir = self.root_dir / "logs"
         else:
             self.log_dir = Path(self.log_dir)
+        if self.prompts_dir is None:
+            self.prompts_dir = self.root_dir / "automation" / "prompts"
+        else:
+            self.prompts_dir = Path(self.prompts_dir)
         if not self.tg_proxy:
             self.tg_proxy = self.okx_proxy
 
@@ -282,8 +287,6 @@ def build_config(
     cdp_url = _first_env(env_map, ("OKX_CDP_URL", "CDP_URL", "BROWSER_CDP_URL"), DEFAULT_CDP_URL) or DEFAULT_CDP_URL
     tz = _first_env(env_map, ("OKX_TZ", "AUTOMATION_TZ"), DEFAULT_TZ) or DEFAULT_TZ
     author_id = _first_env(env_map, ("OKX_AUTHOR_ID", "ORBIT_AUTHOR_ID"), DEFAULT_AUTHOR_ID) or DEFAULT_AUTHOR_ID
-    dashboard_host = _first_env(env_map, ("DASHBOARD_HOST", "OKX_DASHBOARD_HOST"), DEFAULT_DASHBOARD_HOST)
-    dashboard_port = _env_int(env_map, ("DASHBOARD_PORT", "OKX_DASHBOARD_PORT"), DEFAULT_DASHBOARD_PORT)
     llm_backend = _first_env(env_map, ("LLM_BACKEND", "OKX_LLM_BACKEND"), DEFAULT_LLM_BACKEND) or DEFAULT_LLM_BACKEND
     claude_bin = _first_env(env_map, ("CLAUDE_BIN", "OKX_CLAUDE_BIN"), DEFAULT_CLAUDE_BIN) or DEFAULT_CLAUDE_BIN
     claude_effort = _first_env(env_map, ("CLAUDE_EFFORT", "OKX_CLAUDE_EFFORT"), DEFAULT_CLAUDE_EFFORT) or DEFAULT_CLAUDE_EFFORT
@@ -299,6 +302,14 @@ def build_config(
     tg_poll_timeout_sec = _env_int(
         env_map, ("TG_POLL_TIMEOUT_SEC", "OKX_TG_POLL_TIMEOUT_SEC"), DEFAULT_TG_POLL_TIMEOUT_SEC
     )
+    prompts_dir = _env_path(
+        env_map, ("OKX_PROMPTS_DIR",), root / "automation" / "prompts"
+    )
+    capture_enabled = _first_env(env_map, ("OKX_CAPTURE_ENABLED",), "1") or "1"
+    capture_owner = _first_env(env_map, ("OKX_CAPTURE_OWNER",), "claude") or "claude"
+    capture_auto_stop_chrome = (
+        _first_env(env_map, ("OKX_CAPTURE_AUTO_STOP_CHROME",), "1") or "1"
+    )
 
     return Config(
         root_dir=root,
@@ -309,8 +320,6 @@ def build_config(
         cdp_url=cdp_url,
         tz=tz,
         author_id=str(author_id),
-        dashboard_host=dashboard_host,
-        dashboard_port=dashboard_port,
         llm_backend=llm_backend,
         claude_bin=claude_bin,
         tg_bot_token=tg_bot_token,
@@ -323,6 +332,10 @@ def build_config(
         llm_timeout_sec=llm_timeout_sec,
         tg_bot_enabled=tg_bot_enabled,
         tg_poll_timeout_sec=tg_poll_timeout_sec,
+        prompts_dir=prompts_dir,
+        capture_enabled=capture_enabled,
+        capture_owner=capture_owner,
+        capture_auto_stop_chrome=capture_auto_stop_chrome,
     )
 
 

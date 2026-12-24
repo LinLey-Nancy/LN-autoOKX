@@ -578,7 +578,7 @@ class TestNotifyTelegram(unittest.TestCase):
                 level="error" if i == 3 else "warn",
                 title=f"告警{i}",
                 body=f"详情{i}",
-                channel="dashboard",
+                channel="telegram",
                 cooldown_sec=0,
             )
 

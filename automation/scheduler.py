@@ -6,9 +6,15 @@ tick(conn, config, *, dry_run=False, now=None, llm=None, ...)：
 - 写心跳 system_health('scheduler_heartbeat','ok',...)；
 - 按 settings 里 last_run_* 时间戳调度到期任务：
   health 每 20 分钟 / collect 每 90 分钟 / metrics 每 15 分钟 /
+  comments_sync 每 2 分钟心跳时检查：已发帖按 10m/20m/1h/2h/5h/8h/24h 档位抓评论（最多 24 小时）/
   plan 每天过 quiet_end+15 分钟且今日尚无计划、未暂停时一次 /
+  morning 每天 08:00 后一次（TG 已配置时）：推送今日排期/已发布列表，并主动巡检
+    登录态（必要时启动 Agent Chrome，巡检后关闭；登录失效/未登录单独发告警）/
   prepare 对 planned 且距 target_at ≤25 分钟帖子跑一次 prepare（每次最多 1 篇）/
-  publish 对 ready 且 target_at <= now 的帖子调用 publish_post（内部仍有全部门禁）/
+  publish 对 ready 且 target_at <= now 的帖子调用 publish_post（内部仍有全部门禁）；
+    若到期 ready 帖 has_images=1 且 image_paths_json 为空，会先尝试 capture_for_post 自动截图
+    （至少 2 张合格才生效；截图期间不关 Chrome，供紧随其后的发布复用），
+    截图失败或不足 2 张则跳过本次发布并写告警；
   replies 每 10 分钟分类 + 执行到期回复 /
   digest 每天 22:15 后一次（含 notify=True）/
   tg 已配置时每次 tick flush_alerts，tg_bot_enabled='1' 时短轮询 run_once。
@@ -28,6 +34,7 @@ from dataclasses import replace
 from datetime import datetime, timedelta
 from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple
 
+from . import capture as capture_mod
 from . import collect as collect_mod
 from . import db as dbmod
 from . import digest as digest_mod
@@ -54,11 +61,12 @@ INTERVAL_TASKS: Dict[str, int] = {
     "replies": 10 * 60,
 }
 TASK_ORDER: Tuple[str, ...] = (
-    "health", "collect", "metrics", "plan", "prepare",
+    "health", "collect", "metrics", "comments_sync", "plan", "morning", "prepare",
     "publish", "replies", "digest", "tg",
 )
 PREPARE_LOOKAHEAD_MIN = 25
 DIGEST_AFTER_MIN = 22 * 60 + 15  # 22:15
+MORNING_REPORT_AFTER_MIN = 8 * 60  # 08:00
 PLAN_AFTER_QUIET_END_MIN = 15
 
 
@@ -259,6 +267,51 @@ def _digest_due(conn: sqlite3.Connection, config: Config, now_dt: datetime) -> T
     return True, "due"
 
 
+def _comments_sync_due(conn: sqlite3.Connection, config: Config, now_dt: datetime) -> Tuple[bool, str]:
+    """是否有已发帖到达评论扫描档位（10m/20m/1h/2h/5h/8h/24h）且尚未同步。"""
+    tz_name = getattr(config, "tz", None)
+    try:
+        rows = conn.execute(
+            "SELECT content_id, actual_at, post_date, created_at FROM posts "
+            "WHERE status = 'published' AND content_id IS NOT NULL AND TRIM(content_id) != ''"
+        ).fetchall()
+    except Exception:  # noqa: BLE001
+        rows = []
+    for row in rows:
+        content_id = str(_row_get(row, "content_id") or "")
+        if not content_id:
+            continue
+        published_at = (
+            _row_get(row, "actual_at") or _row_get(row, "post_date") or _row_get(row, "created_at")
+        )
+        existing = dbmod.get_comment_sync_labels(conn, content_id)
+        label = metrics_mod.pick_due_comment_sync_label(
+            published_at, now_dt, existing, tz_name=tz_name
+        )
+        if label:
+            return True, f"due:{content_id}:{label}"
+    return False, "not_due"
+
+
+def _morning_due(conn: sqlite3.Connection, config: Config, now_dt: datetime) -> Tuple[bool, str]:
+    """每日 08:00 后推送一次今日安排（仅 TG 已配置时）。"""
+    if not _tg_configured(config):
+        return False, "telegram_not_configured"
+    minute_of_day = now_dt.hour * 60 + now_dt.minute
+    if minute_of_day < MORNING_REPORT_AFTER_MIN:
+        return False, "before_08:00"
+    today = now_dt.strftime("%Y-%m-%d")
+    last = _last_run(conn, "morning")
+    if last is not None:
+        try:
+            last_local = last.astimezone(get_tz(getattr(config, "tz", None)))
+        except Exception:  # noqa: BLE001
+            last_local = last
+        if last_local.strftime("%Y-%m-%d") == today:
+            return False, "already_ran_today"
+    return True, "due"
+
+
 def _tg_configured(config: Config) -> bool:
     return bool(
         str(getattr(config, "tg_bot_token", "") or "").strip()
@@ -292,6 +345,16 @@ def default_metrics_step(conn: sqlite3.Connection, config: Config, **ctx: Any) -
         conn, config,
         api_client=ctx.get("api_client"),
         now=ctx.get("now"),
+        include_comments=False,  # 评论改由 comments_sync 按独立档位抓取
+    )
+
+
+def default_comment_sync_step(conn: sqlite3.Connection, config: Config, **ctx: Any) -> Dict[str, Any]:
+    return metrics_mod.run_comment_sync(
+        conn, config,
+        api_client=ctx.get("api_client"),
+        now=ctx.get("now"),
+        limit=20,
     )
 
 
@@ -364,6 +427,67 @@ def default_digest_step(conn: sqlite3.Connection, config: Config, **ctx: Any) ->
     )
 
 
+def default_morning_step(conn: sqlite3.Connection, config: Config, **ctx: Any) -> Dict[str, Any]:
+    """每日 08:00 早报：推送今日排期/已发布 + 主动巡检登录态（失效单独告警）。"""
+    if not _tg_configured(config):
+        return {"status": "skipped", "reason": "telegram_not_configured"}
+    now_dt = ctx.get("now_dt")
+    now_s = ctx.get("now") or _iso(_now_dt(now_dt, config), config)
+    if isinstance(now_dt, datetime):
+        today = now_dt.strftime("%Y-%m-%d")
+    else:
+        today = str(ctx.get("date") or now_s[:10])
+    try:
+        report = tg_bot_mod.build_today_report(
+            conn, config, now_dt=now_dt if isinstance(now_dt, datetime) else None
+        )
+    except Exception as e:  # noqa: BLE001
+        report = f"今日安排读取失败：{type(e).__name__}: {e}"
+
+    probe = health_mod.probe_login_state(
+        conn, config,
+        chrome_checker=ctx.get("chrome_checker"),
+        chrome_starter=ctx.get("chrome_starter"),
+        chrome_stopper=ctx.get("chrome_stopper"),
+        login_checker=ctx.get("login_checker"),
+    )
+    login_ok = probe.get("login_ok")
+    detail = str(probe.get("detail") or "")[:200]
+    if login_ok is True:
+        login_line = "登录态：✅ 正常"
+    elif probe.get("chrome_ok") is False:
+        login_line = f"登录态：⚠️ 未能检测（{detail}）"
+    else:
+        login_line = (
+            f"登录态：❌ 失效/未登录（{detail}）\n"
+            "请到 Agent Chrome 重新登录 OKX，否则发帖/自动发布会被拦截。"
+        )
+    body = report + "\n\n" + login_line
+    alert_id = dbmod.enqueue_alert(
+        conn, f"morning_report:{today}", level="info",
+        title=f"今日发帖安排 {today}", body=body, channel="telegram", now=now_s,
+    )
+    login_alert_id = None
+    if login_ok is not True:
+        chrome_issue = probe.get("chrome_ok") is False
+        login_alert_id = dbmod.enqueue_alert(
+            conn, f"login_probe_failed:{today}",
+            level="warn" if chrome_issue else "error",
+            title=("登录态巡检未完成：Agent Chrome 不可用" if chrome_issue
+                   else "OKX 登录态失效：请重新登录 Agent Chrome"),
+            body=detail or "登录态检查未通过",
+            channel="telegram", now=now_s,
+        )
+    return {
+        "status": "ok",
+        "date": today,
+        "alert_id": alert_id,
+        "login_ok": login_ok,
+        "login_alert_id": login_alert_id,
+        "probe_status": probe.get("status"),
+    }
+
+
 def default_tg_step(conn: sqlite3.Connection, config: Config, **ctx: Any) -> Dict[str, Any]:
     if not _tg_configured(config):
         return {"status": "skipped", "reason": "telegram_not_configured"}
@@ -381,7 +505,9 @@ def default_tg_step(conn: sqlite3.Connection, config: Config, **ctx: Any) -> Dic
         except Exception:  # noqa: BLE001
             short_cfg = config
         try:
-            bot_res = tg_bot_mod.run_once(conn, short_cfg, llm=ctx.get("llm"))
+            bot_res = tg_bot_mod.run_once(
+                conn, short_cfg, llm=ctx.get("llm"), runner=ctx.get("runner")
+            )
         except Exception as e:  # noqa: BLE001
             bot_res = {"status": "error", "error": f"{type(e).__name__}: {e}"}
         out["bot"] = bot_res
@@ -396,7 +522,9 @@ _DEFAULT_STEPS: Dict[str, Callable[..., Any]] = {
     "health": default_health_step,
     "collect": default_collect_step,
     "metrics": default_metrics_step,
+    "comments_sync": default_comment_sync_step,
     "plan": default_plan_step,
+    "morning": default_morning_step,
     "prepare": default_prepare_step,
     "publish": default_publish_step,
     "replies": default_replies_step,
@@ -473,6 +601,48 @@ def _resolve_custom_steps(
 # tick
 # ---------------------------------------------------------------------------
 
+def _call_capture_fn(
+    fn: Callable[..., Any],
+    conn: sqlite3.Connection,
+    config: Config,
+    post_id: int,
+    now_s: str,
+    *,
+    keep_chrome: bool = False,
+) -> Any:
+    """调用截图回调：兼容 capture_for_post / (conn, config, **ctx) / (post_id) 等写法。"""
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return fn(conn, config, post_id)
+    params = sig.parameters
+    has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+    has_var_pos = any(p.kind == inspect.Parameter.VAR_POSITIONAL for p in params.values())
+    positional = [
+        p for p in params.values()
+        if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+    ]
+    if has_var_pos or len(positional) >= 2:
+        args: List[Any] = [conn, config]
+    elif len(positional) == 1:
+        pname = positional[0].name
+        if pname in ("post_id", "pid", "id"):
+            args = [int(post_id)]
+        else:
+            args = [conn]
+    else:
+        args = []
+    consumed = {p.name for p in positional[: len(args)]}
+    kwargs: Dict[str, Any] = {}
+    extras = {"post_id": int(post_id), "now": now_s, "keep_chrome": bool(keep_chrome)}
+    for key, value in extras.items():
+        if key in consumed:
+            continue
+        if has_var_kw or key in params:
+            kwargs[key] = value
+    return fn(*args, **kwargs)
+
+
 def tick(
     conn: sqlite3.Connection,
     config: Config,
@@ -485,6 +655,10 @@ def tick(
     runner: Optional[Callable[..., Any]] = None,
     whoami_runner: Optional[Callable[..., Any]] = None,
     market_fetcher: Optional[Callable[..., Any]] = None,
+    chrome_checker: Optional[Callable[..., Any]] = None,
+    chrome_starter: Optional[Callable[..., Any]] = None,
+    chrome_stopper: Optional[Callable[..., Any]] = None,
+    login_checker: Optional[Callable[..., Any]] = None,
     readback_delay_sec: float = 12.0,
     with_search: bool = False,
     lease_sec: int = DEFAULT_LEASE_SEC,
@@ -492,9 +666,12 @@ def tick(
     health_fn: Optional[Callable[..., Any]] = None,
     collect_fn: Optional[Callable[..., Any]] = None,
     metrics_fn: Optional[Callable[..., Any]] = None,
+    comments_sync_fn: Optional[Callable[..., Any]] = None,
     plan_fn: Optional[Callable[..., Any]] = None,
+    morning_fn: Optional[Callable[..., Any]] = None,
     prepare_fn: Optional[Callable[..., Any]] = None,
     publish_fn: Optional[Callable[..., Any]] = None,
+    capture_fn: Optional[Callable[..., Any]] = None,
     replies_fn: Optional[Callable[..., Any]] = None,
     digest_fn: Optional[Callable[..., Any]] = None,
     tg_fn: Optional[Callable[..., Any]] = None,
@@ -545,8 +722,10 @@ def tick(
         steps,
         {
             "health": health_fn, "collect": collect_fn, "metrics": metrics_fn,
-            "plan": plan_fn, "prepare": prepare_fn, "publish": publish_fn,
-            "replies": replies_fn, "digest": digest_fn, "tg": tg_fn,
+            "comments_sync": comments_sync_fn,
+            "plan": plan_fn, "morning": morning_fn, "prepare": prepare_fn,
+            "publish": publish_fn, "replies": replies_fn, "digest": digest_fn,
+            "tg": tg_fn,
         },
         step_aliases,
     )
@@ -564,6 +743,10 @@ def tick(
         "runner": runner,
         "whoami_runner": whoami_runner,
         "market_fetcher": market_fetcher,
+        "chrome_checker": chrome_checker,
+        "chrome_starter": chrome_starter,
+        "chrome_stopper": chrome_stopper,
+        "login_checker": login_checker,
         "readback_delay_sec": readback_delay_sec,
         "with_search": with_search,
     }
@@ -608,6 +791,14 @@ def tick(
             else:
                 skipped[task] = reason
 
+        # --- comments_sync（发帖后 10m/20m/1h/2h/5h/8h/24h 档位抓评论） ------
+        comments_due, comments_reason = _comments_sync_due(conn, config, now_dt)
+        if comments_due:
+            due.append("comments_sync")
+            _decide_and_run("comments_sync")
+        else:
+            skipped["comments_sync"] = comments_reason
+
         # --- plan（每天 quiet_end+15 后一次，且今日尚无计划、未暂停） -------
         plan_is_due, plan_reason = _plan_due(conn, config, now_dt)
         if plan_is_due:
@@ -615,6 +806,14 @@ def tick(
             _decide_and_run("plan")
         else:
             skipped["plan"] = plan_reason
+
+        # --- morning（每天 08:00 后一次：推送今日安排 + 登录态巡检） --------
+        morning_is_due, morning_reason = _morning_due(conn, config, now_dt)
+        if morning_is_due:
+            due.append("morning")
+            _decide_and_run("morning")
+        else:
+            skipped["morning"] = morning_reason
 
         # --- prepare（最多 1 篇） ------------------------------------------
         prep_row = _select_prepare_post(conn, config, now_dt)
@@ -632,30 +831,145 @@ def tick(
                 pass
             else:
                 pub_items: List[Dict[str, Any]] = []
+                capture_items: List[Dict[str, Any]] = []
                 fn = custom.get("publish") or _DEFAULT_STEPS["publish"]
-                executed.append("publish")
+                capture_started = False
+                publish_started = False
+                blocked_count = 0
                 for row in pub_rows[:10]:
+                    pid = int(row["id"])
                     extras = dict(base_extras)
-                    extras["post_id"] = int(row["id"])
+                    extras["post_id"] = pid
+                    # 到期 ready 帖需要配图但没有路径：先自动截图（至少 2 张），
+                    # 截图期间 keep_chrome=True（发布紧接着还要用 Chrome），
+                    # 不足 2 张 / 失败则跳过本次发布并告警。
+                    if capture_mod.needs_auto_capture(row, config):
+                        cap_fn = capture_fn if capture_fn is not None else capture_mod.capture_for_post
+                        try:
+                            cap_res = _call_capture_fn(
+                                cap_fn, conn, config, pid, now_s, keep_chrome=True
+                            )
+                        except Exception as e:  # noqa: BLE001
+                            cap_res = {
+                                "ok": False, "post_id": pid, "status": "error",
+                                "paths": [], "errors": [f"{type(e).__name__}: {e}"],
+                                "warnings": [], "targets": [],
+                            }
+                        if not isinstance(cap_res, dict):
+                            cap_res = {
+                                "ok": bool(cap_res), "post_id": pid,
+                                "paths": [],
+                                "errors": [] if cap_res else ["自动截图失败"],
+                                "warnings": [], "targets": [],
+                            }
+                        cap_paths = list(cap_res.get("paths") or [])
+                        cap_ok = (
+                            bool(cap_res.get("ok"))
+                            and len(cap_paths) >= capture_mod.MIN_CAPTURE_PATHS
+                        )
+                        if not capture_started:
+                            executed.append("capture")
+                            capture_started = True
+                        cap_record = dict(cap_res)
+                        cap_record["ok"] = cap_ok
+                        if not cap_ok and cap_record.get("status") in (None, "ok", "warn"):
+                            cap_record["status"] = "error"
+                        capture_items.append(cap_record)
+                        if not cap_ok:
+                            err_msg = "; ".join(
+                                str(e) for e in (cap_res.get("errors") or []) if str(e)
+                            )
+                            if not err_msg:
+                                err_msg = (
+                                    f"自动截图仅 {len(cap_paths)} 张"
+                                    f"（至少需要 {capture_mod.MIN_CAPTURE_PATHS} 张）"
+                                )
+                            blocked_count += 1
+                            errors.append(f"capture#{pid}: {err_msg}")
+                            pub_items.append({
+                                "status": "skipped",
+                                "post_id": pid,
+                                "reason": "capture_failed",
+                                "error": err_msg,
+                            })
+                            try:
+                                dbmod.enqueue_alert(
+                                    conn,
+                                    f"capture_failed:{pid}",
+                                    level="warn",
+                                    title=f"自动截图失败，已跳过发布：post #{pid}",
+                                    body=f"post_id={pid}；{err_msg}",
+                                    channel="telegram",
+                                    now=now_s,
+                                )
+                            except Exception as e:  # noqa: BLE001
+                                logger.warning("写入截图失败告警异常：%s", e)
+                            continue
+                        # 截图成功：重新读取 posts 行，确保后续 publish 看到最新字段
+                        try:
+                            refreshed = conn.execute(
+                                "SELECT * FROM posts WHERE id = ?", (pid,)
+                            ).fetchone()
+                            if refreshed is not None:
+                                row = refreshed
+                        except Exception:  # noqa: BLE001
+                            pass
+                    if not publish_started:
+                        executed.append("publish")
+                        publish_started = True
                     try:
                         res = _call_step(fn, conn, config, extras)
                     except Exception as e:  # noqa: BLE001
-                        res = {"status": "error", "post_id": int(row["id"]),
+                        res = {"status": "error", "post_id": pid,
                                "error": f"{type(e).__name__}: {e}"}
-                        errors.append(f"publish#{row['id']}: {type(e).__name__}: {e}")
+                        errors.append(f"publish#{pid}: {type(e).__name__}: {e}")
                     if not isinstance(res, dict):
                         res = {"status": "ok", "result": res}
                     pub_items.append(res)
+
+                # 截图时保留了 Chrome（供紧接着的发布使用）；循环结束后统一收尾关闭，
+                # 避免发布被门禁拦截（未真正执行发布）时 Chrome 常驻。关闭脚本幂等。
+                if capture_items and capture_fn is None:
+                    try:
+                        capture_mod.stop_chrome(config)
+                    except Exception as e:  # noqa: BLE001
+                        logger.warning("关闭 Agent Chrome 异常：%s", e)
+
+                if capture_items:
+                    if len(capture_items) == 1:
+                        results["capture"] = capture_items[0]
+                    else:
+                        any_ok = any(bool(c.get("ok")) for c in capture_items)
+                        all_ok = all(bool(c.get("ok")) for c in capture_items)
+                        results["capture"] = {
+                            "status": "ok" if all_ok else ("warn" if any_ok else "error"),
+                            "ok": all_ok,
+                            "items": capture_items,
+                        }
+                if not publish_started and capture_items:
+                    skipped["publish"] = "capture_failed"
                 if len(pub_items) == 1:
                     results["publish"] = pub_items[0]
                 else:
                     succeeded = sum(1 for r in pub_items if r.get("status") == "published")
                     failed = sum(1 for r in pub_items if r.get("status") in ("failed", "error"))
+                    blocked = sum(
+                        1 for r in pub_items if r.get("status") in ("skipped", "blocked")
+                    )
+                    if failed == 0 and blocked == 0:
+                        pub_status = "ok"
+                    elif succeeded > 0:
+                        pub_status = "warn"
+                    elif failed > 0:
+                        pub_status = "error"
+                    else:
+                        pub_status = "warn"
                     results["publish"] = {
-                        "status": "ok" if failed == 0 else ("warn" if succeeded else "error"),
+                        "status": pub_status,
                         "items": pub_items,
                         "published": succeeded,
                         "failed": failed,
+                        "blocked": blocked,
                     }
                 try:
                     dbmod.set_setting(conn, "last_run_publish", now_s)
@@ -664,8 +978,17 @@ def tick(
         else:
             skipped["publish"] = "no_due_ready_post"
 
-        # --- replies（每 10 分钟：分类 + 到期回复） -------------------------
+        # --- replies（每 10 分钟；有刚抓到的新评论时也会立刻跑一轮） --------
         replies_due, replies_reason = _interval_due(conn, "replies", INTERVAL_TASKS["replies"], now_dt)
+        if not replies_due:
+            try:
+                new_unclassified = conn.execute(
+                    "SELECT COUNT(*) FROM comments WHERE classification = 'unclassified' AND action = 'new'"
+                ).fetchone()[0]
+            except Exception:  # noqa: BLE001
+                new_unclassified = 0
+            if new_unclassified:
+                replies_due, replies_reason = True, f"new_unclassified={new_unclassified}"
         if replies_due:
             due.append("replies")
             _decide_and_run("replies")

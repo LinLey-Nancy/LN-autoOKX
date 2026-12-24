@@ -7,8 +7,9 @@ import argparse
 import json
 import sys
 import time
-from typing import Any, List, Optional
+from typing import Any, List, Mapping, Optional
 
+from . import capture as capture_mod
 from . import collect as collect_mod
 from . import db as dbmod
 from . import digest as digest_mod
@@ -261,6 +262,99 @@ def cmd_tg_bot(cfg: Config, once: bool = False) -> int:
     return 0 if res.get("status") != "error" else 1
 
 
+def cmd_tg_find_chat(cfg: Config, client: Any = None) -> int:
+    """只读拉取最近更新，找出最近给 Bot 发消息的 chat_id（仅需 TG_BOT_TOKEN）。"""
+    token = str(getattr(cfg, "tg_bot_token", "") or "").strip()
+    if client is None:
+        if not token:
+            print(
+                "Telegram 未配置：请先在 .env 设置 TG_BOT_TOKEN（TG_CHAT_ID 可留空）",
+                file=sys.stderr,
+            )
+            return 1
+        client = notify_tg_mod.TelegramClient.from_config(cfg)
+    else:
+        token = token or str(getattr(client, "token", "") or "")
+    try:
+        updates = client.get_updates(timeout=3)
+    except Exception as e:  # noqa: BLE001
+        msg = notify_tg_mod.mask_token(f"{type(e).__name__}: {e}", token)
+        print(f"[tg-find-chat 失败] {msg}", file=sys.stderr)
+        return 1
+
+    order: List[str] = []
+    by_chat: dict = {}
+    for upd in updates or []:
+        if not isinstance(upd, Mapping):
+            continue
+        msg = None
+        for key in ("message", "edited_message", "channel_post"):
+            candidate = upd.get(key)
+            if isinstance(candidate, Mapping):
+                msg = candidate
+                break
+        if msg is None:
+            continue
+        chat = msg.get("chat") if isinstance(msg.get("chat"), Mapping) else {}
+        cid = chat.get("id")
+        if cid is None:
+            continue
+        chat_key = str(cid)
+        text = msg.get("text") or msg.get("caption") or ""
+        text_s = " ".join(str(text).split())
+        if len(text_s) > 60:
+            text_s = text_s[:59] + "…"
+        text_s = notify_tg_mod.mask_token(text_s, token)
+        username = str(chat.get("username") or "").strip()
+        first_name = str(chat.get("first_name") or chat.get("title") or "").strip()
+        if chat_key in by_chat:
+            try:
+                order.remove(chat_key)
+            except ValueError:
+                pass
+        order.append(chat_key)
+        by_chat[chat_key] = {
+            "chat_id": cid,
+            "username": username,
+            "first_name": first_name,
+            "text": text_s,
+        }
+
+    if not order:
+        print("最近没有收到消息。请先在 Telegram 给 Bot 发任意一条消息，再重新运行 tg-find-chat。")
+        print("拿到 chat_id 后填到 .env 的 TG_CHAT_ID=<chat_id> 即可。")
+        return 0
+
+    lines = [f"最近给该 Bot 发过消息的 chat（共 {len(order)} 个，按最近活跃排序）："]
+    for chat_key in reversed(order):
+        item = by_chat[chat_key]
+        username = f"@{item['username']}" if item["username"] else "-"
+        first_name = item["first_name"] or "-"
+        text_s = item["text"] or "-"
+        lines.append(
+            f"  chat_id={item['chat_id']}  username={username}  "
+            f"first_name={first_name}  text={text_s}"
+        )
+    lines.append("提示：把上面的 chat_id 填到 .env 的 TG_CHAT_ID=<chat_id> 即可（不要分享 Bot token）。")
+    print(notify_tg_mod.mask_token("\n".join(lines), token))
+    return 0
+
+
+def cmd_capture(cfg: Config, post_id: int, keep_chrome: bool = False) -> int:
+    cfg.ensure_dirs()
+    conn = dbmod.init_db(cfg.db_path)
+    try:
+        res = capture_mod.capture_for_post(conn, cfg, post_id, keep_chrome=keep_chrome)
+    finally:
+        conn.close()
+    print(
+        f"自动截图结果：{'成功' if res.get('ok') else '失败'}"
+        f"（post_id={post_id}，{len(res.get('paths') or [])} 张）"
+    )
+    _print_kv("", res)
+    return 0 if res.get("ok") else 1
+
+
 # ---------------------------------------------------------------------------
 # 阶段 4：内容流水线（plan -> outline -> draft -> review -> gate，停在 ready）
 # ---------------------------------------------------------------------------
@@ -462,7 +556,7 @@ def cmd_run_loop(cfg: Config, interval: float = 60) -> int:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="python -m automation",
-        description="OKX Orbit 自动化（阶段 1-5：配置 / SQLite / 采集 / LLM / 内容流水线 / 发布与调度）",
+        description="OKX Orbit 自动化（阶段 1-6：配置 / SQLite / 采集 / LLM / 内容流水线 / 发布与调度 / 提示词与自动截图）",
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
@@ -494,6 +588,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_tg_bot = sub.add_parser("tg-bot", help="运行 Telegram 双向 Bot")
     p_tg_bot.add_argument("--once", action="store_true", help="只拉取处理一轮更新后退出")
 
+    sub.add_parser(
+        "tg-find-chat",
+        help="只读拉取最近消息，找出 chat_id（仅需 TG_BOT_TOKEN，TG_CHAT_ID 可先留空）",
+    )
+
     # 阶段 4：内容流水线（gate 通过后仅停在 ready，不执行真实发帖）
     p_plan = sub.add_parser("plan", help="生成某天轻量发帖日计划（写入 planned）")
     p_plan.add_argument("--date", default=None, help="日期 YYYY-MM-DD（默认今天，按配置时区）")
@@ -519,6 +618,10 @@ def build_parser() -> argparse.ArgumentParser:
     # 阶段 5：图片校验 / 安全发布 / 评论分类与延迟回复 / 复盘 / 调度器
     p_media = sub.add_parser("media-check", help="校验图片文件格式、大小与分辨率")
     p_media.add_argument("paths", nargs="+", help="图片路径（可多个）")
+
+    p_capture = sub.add_parser("capture", help="为指定帖子自动截取 1-2 张公开配图")
+    p_capture.add_argument("post_id", type=int, help="posts.id")
+    p_capture.add_argument("--keep-chrome", action="store_true", help="截完不关闭 Agent Chrome")
 
     p_publish = sub.add_parser("publish", help="按全部门禁安全发布指定 ready 帖子")
     p_publish.add_argument("post_id", type=int, help="posts.id")
@@ -571,6 +674,8 @@ def main(argv: Optional[List[str]] = None) -> int:
             return cmd_tg_flush(cfg)
         if args.command == "tg-bot":
             return cmd_tg_bot(cfg, once=args.once)
+        if args.command == "tg-find-chat":
+            return cmd_tg_find_chat(cfg)
         if args.command == "plan":
             return cmd_plan(cfg, date=args.date, force=args.force)
         if args.command == "outline":
@@ -585,6 +690,8 @@ def main(argv: Optional[List[str]] = None) -> int:
             return cmd_prepare(cfg, args.post_id)
         if args.command == "media-check":
             return cmd_media_check(cfg, args.paths)
+        if args.command == "capture":
+            return cmd_capture(cfg, args.post_id, keep_chrome=args.keep_chrome)
         if args.command == "publish":
             return cmd_publish(cfg, args.post_id, force_publish=args.force_publish)
         if args.command == "classify-comments":

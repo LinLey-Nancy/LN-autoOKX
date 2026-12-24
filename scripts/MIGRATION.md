@@ -6,11 +6,12 @@
 
 | 内容 | 说明 |
 |---|---|
-| 代码目录 | 整个仓库（至少包含 `automation/`、`orbit/`、`dashboard/`、`docs/`、`scripts/`、`_research/`、`drafts/`） |
+| 代码目录 | 整个仓库（至少包含 `automation/`、`orbit/`、`docs/`、`scripts/`、`_research/`、`drafts/`） |
 | `.env` | 本机环境变量/密钥（代理、LLM、Telegram 等）；**含密钥，请通过安全渠道传输，不要提交到 git** |
 | `data/orbit_auto.db` | SQLite 状态库（帖子、指标、评论、话题、设置、告警）；**建议用在线备份，不要直接拷贝正在写入的 WAL 数据库** |
+| `data/captures/` | 自动截图产物（`<data_dir>/captures/<post_date>/post_<id>_<idx>_<kind>.png`）；`image_paths_json` 存的是相对仓库根的路径，需随 `data/` 一并迁移 |
 | `logs/` | 可选（排障日志） |
-| 待发帖引用的图片 | 若 `posts.image_paths_json` 里有尚未发布的相对路径（如 `drafts/img/xxx.png`），需一并带过去 |
+| 待发帖引用的图片 | 若 `posts.image_paths_json` 里有尚未发布的相对路径（如 `drafts/img/xxx.png`、`data/captures/...`），需一并带过去 |
 | 预测卡 JSON | 如 `drafts/plugin_prediction_*.json`（发布时按 `prediction_event_id` 自动查找） |
 
 ### SQLite 在线备份命令
@@ -51,20 +52,23 @@ TG_BOT_TOKEN=123456:ABC...
 TG_CHAT_ID=123456789
 TG_BOT_ENABLED=0
 
-# ---- 监控面板（远程访问必须设置） ----
-DASHBOARD_HOST=127.0.0.1
-DASHBOARD_PORT=8787
-DASHBOARD_TOKEN=请换成足够长的随机串
-
 # 可选：Agent Chrome CDP（默认 http://127.0.0.1:9333）
 # OKX_CDP_URL=http://127.0.0.1:9333
+
+# ---- 提示词与自动截图（阶段 6，可选） ----
+# 自定义提示词目录（覆盖同名 .md；默认 <仓库根>/automation/prompts）
+# OKX_PROMPTS_DIR=
+# 流水线 / 调度器自动截图开关与 CHROME 行为
+OKX_CAPTURE_ENABLED=1
+OKX_CAPTURE_OWNER=claude
+OKX_CAPTURE_AUTO_STOP_CHROME=1
 ```
 
 说明：
 - `OKX_PROXY` / `TG_PROXY` 设为 `direct`（或 `none`/`off`）表示强制直连，忽略系统代理；本机走 Clash 时可填 `http://127.0.0.1:7897`。
-- `DASHBOARD_TOKEN` 仅面板服务读取；若面板只监听 `127.0.0.1`，远程访问请用 SSH 隧道或反代并务必设置 Token。
 - 真实发帖 / 回评依赖 `orbit` 的 Agent Chrome（`browser-harness`）且 `okx.com` 已登录。迁到 Linux 云服务器时，需要自行部署 Chrome + CDP + `browser-harness` 并完成登录；否则可先只跑采集 / 计划 / 摘要 / 回采，把 `publish_mode` 保持 `draft_only`。
-- 迁移后先核对安全开关（默认即安全）：`paused=0`、`publish_mode=draft_only`、`auto_reply_enabled=0`；确认登录态、代理、图片后再在面板或通过 Telegram `/mode auto` 切换自动发布。
+- 自动截图（`capture`）与发布会自己检查/启动 Agent Chrome，并在用完后按 `OKX_CAPTURE_AUTO_STOP_CHROME=1` 关闭；需要本机存在 `browser-harness-chrome` / `browser-harness-chrome-stop` 脚本（Windows 在 `~/.local/bin`）。
+- 迁移后先核对安全开关（默认即安全）：`paused=0`、`publish_mode=draft_only`、`auto_reply_enabled=0`；确认登录态、代理、图片后再通过 Telegram `/mode auto` 切换自动发布。
 
 ## 3. 迁移后自检
 
@@ -85,14 +89,20 @@ python -m automation tick --dry-run  # 查看当前到期任务
 # 只预览
 powershell -ExecutionPolicy Bypass -File .\scripts\install_windows_tasks.ps1 -DryRun
 
-# 注册每 2 分钟执行 tick，并登录自启监控面板
-powershell -ExecutionPolicy Bypass -File .\scripts\install_windows_tasks.ps1 -WithDashboard
+# 注册每 2 分钟执行 tick 的计划任务（同时注册登录后常驻的 tg-bot 长轮询任务）
+powershell -ExecutionPolicy Bypass -File .\scripts\install_windows_tasks.ps1
 
-# 卸载
+# 卸载（两个任务一起删）
 powershell -ExecutionPolicy Bypass -File .\scripts\install_windows_tasks.ps1 -Uninstall
 ```
 
 脚本自动按自身位置推导仓库根目录，不写死盘符；使用 `-PythonExe` 可指定解释器完整路径（例如 `/usr/bin/python3` 或本机 Python 安装路径）。
+
+脚本会注册两个计划任务：
+- `OKXOrbitAutomationTick`：每 2 分钟执行 `python -m automation tick`，负责发帖/抓评论/健康检查等定时任务；
+- `OKXOrbitTelegramBot`：登录后常驻 `python -m automation tg-bot`（长轮询，隐藏窗口，进程优先级 BelowNormal，每 5 分钟看门狗补起），TG 消息到达后立刻处理。
+
+注意：使用常驻 `tg-bot` 时请把 `.env` 的 `TG_BOT_ENABLED` 设为 `0`（避免与 tick 的短轮询同时拉 `getUpdates` 报 409 冲突）；告警推送由 tick 每轮 flush，不受影响。
 
 ### 4.2 Linux cron（每 2 分钟一次 tick）
 
@@ -105,25 +115,7 @@ powershell -ExecutionPolicy Bypass -File .\scripts\install_windows_tasks.ps1 -Un
 
 ### 4.3 Linux systemd service 示例
 
-**监控面板** `/etc/systemd/system/okx-dashboard.service`：
-
-```ini
-[Unit]
-Description=OKX Orbit Dashboard
-After=network-online.target
-
-[Service]
-Type=simple
-WorkingDirectory=/opt/okx
-ExecStart=/usr/bin/python3 -m dashboard
-Restart=always
-RestartSec=5
-
-[Install]
-WantedBy=multi-user.target
-```
-
-**常驻调度循环（二选一）** `/etc/systemd/system/okx-scheduler.service`：
+**常驻调度循环** `/etc/systemd/system/okx-scheduler.service`：
 
 ```ini
 [Unit]
@@ -177,7 +169,6 @@ WantedBy=timers.target
 
 ```bash
 sudo systemctl daemon-reload
-sudo systemctl enable --now okx-dashboard.service
 sudo systemctl enable --now okx-scheduler.service     # 或：okx-tick.timer
 # systemctl status okx-scheduler && journalctl -u okx-scheduler -f
 ```
@@ -188,5 +179,5 @@ sudo systemctl enable --now okx-scheduler.service     # 或：okx-tick.timer
 
 - **不要同时** 在两台机器上开自动发布 / 自动回复（会共用同一份数据库拷贝但各自发帖）；迁移完成确认新机器正常后再停旧机器。
 - 变更 `publish_mode`、`auto_reply_enabled` 需要显式切换，默认永不自动发帖或回评。
-- 迁到 Linux 后相对路径仍以仓库根目录为基准；只要保持目录结构（`drafts/img/...`、`.env`、`data/`、`logs/`）即可无缝运行。
+- 迁到 Linux 后相对路径仍以仓库根目录为基准；只要保持目录结构（`drafts/img/...`、`data/captures/...`、`.env`、`data/`、`logs/`）即可无缝运行。
 - 若从 Windows 复制文本文件到 Linux，注意 `.env` 与稿件文件保持 UTF-8（无 BOM 更稳妥）；PowerShell 安装脚本仅 Windows 使用。

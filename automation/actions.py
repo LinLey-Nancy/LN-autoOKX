@@ -1,10 +1,12 @@
 # -*- coding: utf-8 -*-
-"""监控面板数据层：面向 dashboard 的 SQLite 只读聚合与受控写入函数。
+"""受控读写动作层：供 Telegram Bot 等自动化入口调用的只读聚合与白名单写入。
 
 设计约束：
 - 只读查询不修改数据；写入仅限白名单动作 / 白名单设置键，绝不接受任意 SQL。
-- 所有文本字段原样返回（不做 HTML 转义，JSON 接口交由前端 textContent 安全渲染）。
-- 与 automation.db 的 schema 保持兼容，不依赖任何第三方包。
+- 所有文本字段原样返回（不做 HTML 转义）。
+- 与 automation.db 的 schema 保持兼容，纯 Python 3.9+ 标准库，不依赖任何第三方包。
+- 本模块由原面板数据层中与面板无关的受控动作提取而来，
+  不包含任何 HTML / HTTP 面板代码。
 """
 
 from __future__ import annotations
@@ -13,11 +15,10 @@ import json
 import re
 import sqlite3
 from datetime import datetime, timedelta
-from statistics import median
-from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Tuple
 
-from automation import db as dbmod
-from automation.config import get_tz, now_iso, parse_datetime, to_iso
+from . import db as dbmod
+from .config import get_tz, now_iso, parse_datetime, to_iso
 
 # ---------------------------------------------------------------------------
 # 常量
@@ -28,7 +29,7 @@ POST_STATUSES: Tuple[str, ...] = (
     "ready", "publishing", "published", "skipped", "failed",
 )
 
-# 允许的面板动作 -> 目标状态（明确不允许直接置为 published）
+# 允许的动作 -> 目标状态（明确不允许直接置为 published）
 POST_ACTION_MAP: Dict[str, str] = {
     "skip": "skipped",
     "reset_planned": "planned",
@@ -81,8 +82,6 @@ QUEUE_REPLY_DELAY_SEC = 180
 MAX_NOTE_LEN = 1000
 MAX_REPLY_LEN = 4000
 
-SNAPSHOT_LABELS: Tuple[str, ...] = ("15m", "1h", "6h", "24h", "72h", "import", "manual")
-
 _ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 _HHMM_RE = re.compile(r"^(\d{1,2}):(\d{2})$")
 
@@ -129,25 +128,11 @@ def _clamp_offset(offset: Any) -> int:
     return max(0, n)
 
 
-def _mean(values: Iterable[Optional[float]]) -> Optional[float]:
-    vals = [v for v in values if v is not None]
-    if not vals:
-        return None
-    return sum(vals) / len(vals)
-
-
-def _median(values: Iterable[Optional[float]]) -> Optional[float]:
-    vals = [v for v in values if v is not None]
-    if not vals:
-        return None
-    return median(vals)
-
-
 def _escape_like(text: str) -> str:
     return text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
 
 
-def _worst_status(statuses: Iterable[Optional[str]]) -> str:
+def _worst_status(statuses: Any) -> str:
     order = {"error": 0, "warn": 1, "ok": 2, "skipped": 3}
     valid = [str(s) for s in statuses if s in order]
     if not valid:
@@ -201,7 +186,7 @@ def _typed_settings(raw: Mapping[str, Any]) -> Dict[str, Any]:
 
 
 def get_settings_typed(conn: sqlite3.Connection) -> Dict[str, Any]:
-    """返回适合 JSON 面板展示的类型化设置（bool / int / str）。"""
+    """返回类型化设置（bool / int / str）。"""
     return _typed_settings(get_editable_settings(conn))
 
 
@@ -516,7 +501,7 @@ def get_overview(conn: sqlite3.Connection) -> Dict[str, Any]:
 
 
 # ---------------------------------------------------------------------------
-# 帖子列表 / 详情 / 受控动作
+# 帖子列表 / 受控动作
 # ---------------------------------------------------------------------------
 
 def _build_post_filters(
@@ -560,19 +545,6 @@ def _build_post_filters(
 
     where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
     return where, params
-
-
-def count_posts(
-    conn: sqlite3.Connection,
-    date: Optional[str] = None,
-    status: Optional[str] = None,
-    q: Optional[str] = None,
-) -> int:
-    """按与 list_posts 相同的筛选条件统计总数。"""
-    _ensure_row_factory(conn)
-    where, params = _build_post_filters(date=date, status=status, q=q)
-    row = conn.execute(f"SELECT COUNT(*) AS c FROM posts p {where}", params).fetchone()
-    return int(row["c"]) if row is not None else 0
 
 
 def list_posts(
@@ -633,78 +605,6 @@ def list_posts(
         d["latest_metric"] = metric_map.get(int(mid)) if mid is not None else None
         items.append(d)
     return items
-
-
-def get_post_detail(conn: sqlite3.Connection, post_id: int) -> Optional[Dict[str, Any]]:
-    """帖子完整档案：JSON 字段安全解析 + 流量快照时间序列 + step_runs + comments。"""
-    _ensure_row_factory(conn)
-    try:
-        pid = int(post_id)
-    except (TypeError, ValueError):
-        raise ValueError("帖子 ID 无效")
-    row = conn.execute("SELECT * FROM posts WHERE id = ?", (pid,)).fetchone()
-    if row is None:
-        return None
-
-    post = dict(row)
-    # JSON 字段安全解析为对象（同时保留 *_json_raw 原始字符串便于排查）
-    paths = _parse_json_safe(post.get("image_paths_json"), [])
-    post["image_paths_json_raw"] = post.get("image_paths_json")
-    post["image_paths"] = paths if isinstance(paths, list) else []
-    post["image_paths_json"] = post["image_paths"]
-
-    for json_col, parsed_name in (
-        ("outline_json", "outline"),
-        ("review_notes_json", "review_notes"),
-        ("gate_report_json", "gate_report"),
-    ):
-        parsed = _parse_json_safe(post.get(json_col))
-        post[json_col + "_raw"] = post.get(json_col)
-        post[parsed_name] = parsed
-        post[json_col] = parsed
-
-    content_id = post.get("content_id") or ""
-    metrics_rows = conn.execute(
-        "SELECT * FROM post_metrics "
-        "WHERE post_id = ? OR (content_id IS NOT NULL AND content_id != '' AND content_id = ?) "
-        "ORDER BY captured_at ASC, id ASC",
-        (pid, str(content_id)),
-    ).fetchall()
-    metrics: List[Dict[str, Any]] = []
-    for m in metrics_rows:
-        item = dict(m)
-        item["raw"] = _parse_json_safe(item.get("raw_json"))
-        metrics.append(item)
-
-    step_runs = [
-        dict(r)
-        for r in conn.execute(
-            "SELECT * FROM step_runs WHERE post_id = ? "
-            "ORDER BY started_at DESC, id DESC LIMIT 100",
-            (pid,),
-        ).fetchall()
-    ]
-
-    comments: List[Dict[str, Any]] = []
-    if content_id:
-        comments = [
-            dict(r)
-            for r in conn.execute(
-                "SELECT id, content_id, comment_id, parent_id, author_name, author_id, "
-                "text, comment_time, classification, action, planned_reply_at, reply_text, "
-                "reply_status, created_at, updated_at "
-                "FROM comments WHERE content_id = ? "
-                "ORDER BY COALESCE(comment_time, created_at) DESC, id DESC LIMIT 200",
-                (str(content_id),),
-            ).fetchall()
-        ]
-
-    result = dict(post)
-    result["post"] = post
-    result["metrics"] = metrics
-    result["step_runs"] = step_runs
-    result["comments"] = comments
-    return result
 
 
 def update_post_action(
@@ -778,357 +678,8 @@ def update_post_action(
 
 
 # ---------------------------------------------------------------------------
-# 流量与复盘分析
-# ---------------------------------------------------------------------------
-
-def _metric_stats(rows: Sequence[Mapping[str, Any]]) -> Dict[str, Any]:
-    views = [r["view_count"] for r in rows if r.get("view_count") is not None]
-    likes = [r["like_count"] for r in rows if r.get("like_count") is not None]
-    comments = [r["comment_num"] for r in rows if r.get("comment_num") is not None]
-    return {
-        "count": len(rows),
-        "avg_view_count": _mean(views),
-        "median_view_count": _median(views),
-        "avg_like_count": _mean(likes),
-        "median_like_count": _median(likes),
-        "avg_comment_num": _mean(comments),
-        "median_comment_num": _median(comments),
-    }
-
-
-def _latest_metric_for_post(
-    conn: sqlite3.Connection, post_id: int, content_id: Optional[str]
-) -> Optional[Dict[str, Any]]:
-    cid = str(content_id or "")
-    if cid:
-        row = conn.execute(
-            "SELECT * FROM post_metrics WHERE post_id = ? OR content_id = ? "
-            "ORDER BY captured_at DESC, id DESC LIMIT 1",
-            (post_id, cid),
-        ).fetchone()
-    else:
-        row = conn.execute(
-            "SELECT * FROM post_metrics WHERE post_id = ? "
-            "ORDER BY captured_at DESC, id DESC LIMIT 1",
-            (post_id,),
-        ).fetchone()
-    return dict(row) if row is not None else None
-
-
-def _latest_metric_published_rows(conn: sqlite3.Connection) -> List[Dict[str, Any]]:
-    rows = conn.execute(
-        """
-        SELECT p.id AS post_id, p.format_type, p.has_images, p.topic_alive,
-               m.view_count, m.like_count, m.comment_num,
-               m.topic_alive AS metric_topic_alive
-        FROM posts p
-        JOIN post_metrics m ON m.id = (
-            SELECT m2.id FROM post_metrics m2
-            WHERE m2.post_id = p.id
-               OR (p.content_id IS NOT NULL AND p.content_id != ''
-                   AND m2.content_id = p.content_id)
-            ORDER BY m2.captured_at DESC, m2.id DESC LIMIT 1
-        )
-        WHERE p.status = 'published'
-        """
-    ).fetchall()
-    return [dict(r) for r in rows]
-
-
-def get_analytics(conn: sqlite3.Connection) -> Dict[str, Any]:
-    """流量复盘：按快照标签 / 格式 / 配图 / 话题存活分组 + 防机器人提醒指标。"""
-    _ensure_row_factory(conn)
-
-    # 1) 按快照标签统计平均值 / 中位数
-    label_buckets: Dict[str, List[Dict[str, Any]]] = {lbl: [] for lbl in SNAPSHOT_LABELS}
-    extra_labels: List[str] = []
-    for row in conn.execute(
-        "SELECT snapshot_label, view_count, like_count, comment_num, quote_num "
-        "FROM post_metrics"
-    ).fetchall():
-        item = dict(row)
-        lbl = str(item.get("snapshot_label") or "unknown")
-        if lbl not in label_buckets:
-            label_buckets[lbl] = []
-            extra_labels.append(lbl)
-        label_buckets[lbl].append(item)
-
-    by_label: List[Dict[str, Any]] = []
-    for lbl in list(SNAPSHOT_LABELS) + extra_labels:
-        entry = {"snapshot_label": lbl}
-        entry.update(_metric_stats(label_buckets[lbl]))
-        by_label.append(entry)
-
-    # 2) 按 format_type / has_images / topic_alive 分组（每篇已发帖取最新快照）
-    per_post = _latest_metric_published_rows(conn)
-
-    def _group(rows: Sequence[Mapping[str, Any]], key_fn) -> Dict[Any, List[Mapping[str, Any]]]:
-        out: Dict[Any, List[Mapping[str, Any]]] = {}
-        for r in rows:
-            out.setdefault(key_fn(r), []).append(r)
-        return out
-
-    groups_format = _group(per_post, lambda r: r.get("format_type"))
-    by_format_type: List[Dict[str, Any]] = []
-    for fmt, rs in sorted(
-        groups_format.items(), key=lambda kv: (-len(kv[1]), str(kv[0] or ""))
-    ):
-        entry = {
-            "format_type": fmt,
-            "label": fmt if fmt not in (None, "") else "未分类",
-        }
-        entry.update(_metric_stats(rs))
-        by_format_type.append(entry)
-
-    groups_images = _group(per_post, lambda r: 1 if int(r.get("has_images") or 0) else 0)
-    by_has_images: List[Dict[str, Any]] = []
-    for key, label in ((1, "有图"), (0, "无图")):
-        rs = groups_images.get(key, [])
-        entry = {"has_images": key, "label": label}
-        entry.update(_metric_stats(rs))
-        by_has_images.append(entry)
-
-    def _topic_key(r: Mapping[str, Any]) -> Optional[int]:
-        ta = r.get("topic_alive")
-        if ta is None:
-            ta = r.get("metric_topic_alive")
-        if ta is None:
-            return None
-        return 1 if int(ta) else 0
-
-    groups_topic = _group(per_post, _topic_key)
-    by_topic_alive: List[Dict[str, Any]] = []
-    for key, label in ((1, "存活"), (0, "下架"), (None, "未知")):
-        rs = groups_topic.get(key, [])
-        entry = {"topic_alive": key, "label": label}
-        entry.update(_metric_stats(rs))
-        by_topic_alive.append(entry)
-
-    # 3) 防机器人 / 重复度提醒：最近 10 篇（跳过 skipped）
-    recent_rows = conn.execute(
-        "SELECT id, content_id, post_date, status, actual_at, target_at, format_type, "
-        "ending_type, topic_id, topic_title, summary, has_images "
-        "FROM posts WHERE status != 'skipped' "
-        "ORDER BY COALESCE(actual_at, target_at, post_date, created_at) DESC, id DESC "
-        "LIMIT 10"
-    ).fetchall()
-    recent: List[Dict[str, Any]] = [dict(r) for r in recent_rows]
-    recent_count = len(recent)
-
-    # 3.1 连续同结尾类型（按时间正序计算最长连续段与末尾连续段）
-    chronological = list(reversed(recent))
-    best_len, best_type = 0, None
-    cur_len, cur_type = 0, None
-    for r in chronological:
-        et = str(r.get("ending_type") or "").strip()
-        if not et:
-            cur_len, cur_type = 0, None
-            continue
-        if et == cur_type:
-            cur_len += 1
-        else:
-            cur_type, cur_len = et, 1
-        if cur_len > best_len:
-            best_len, best_type = cur_len, et
-
-    trail_len, trail_type = 0, None
-    for r in reversed(chronological):
-        et = str(r.get("ending_type") or "").strip()
-        if not et:
-            break
-        if trail_type is None:
-            trail_type, trail_len = et, 1
-        elif et == trail_type:
-            trail_len += 1
-        else:
-            break
-    same_ending_warn = best_len >= 3
-
-    # 3.2 同一话题出现次数
-    topic_counts: Dict[str, Dict[str, Any]] = {}
-    for r in recent:
-        tid = r.get("topic_id")
-        title = r.get("topic_title")
-        if not tid and not title:
-            continue
-        key = str(tid) if tid else f"title:{title}"
-        entry = topic_counts.setdefault(
-            key, {"topic_id": tid, "topic_title": title, "count": 0}
-        )
-        entry["count"] += 1
-    topic_list = sorted(
-        topic_counts.values(),
-        key=lambda x: (-int(x["count"]), str(x.get("topic_title") or "")),
-    )
-    max_topic_count = int(topic_list[0]["count"]) if topic_list else 0
-    repeated_topics = [t for t in topic_list if int(t["count"]) >= 2]
-    topic_reuse_warn = max_topic_count >= 2
-
-    # 3.3 摘要包含「空仓」的比例
-    empty_count = sum(
-        1 for r in recent if "空仓" in str(r.get("summary") or "")
-    )
-    empty_ratio = (empty_count / recent_count) if recent_count else 0.0
-    empty_position_warn = recent_count > 0 and empty_ratio >= 0.5
-
-    # 3.4 平均发帖间隔（分钟）
-    post_times: List[datetime] = []
-    for r in recent:
-        raw_time = r.get("actual_at") or r.get("target_at") or r.get("post_date")
-        dt = parse_datetime(raw_time)
-        if dt is not None:
-            post_times.append(dt)
-    post_times.sort()
-    intervals = [
-        (b - a).total_seconds() / 60.0
-        for a, b in zip(post_times, post_times[1:])
-        if b >= a
-    ]
-    avg_interval_min = _mean(intervals)
-
-    # 3.5 近 10 篇平均点赞 / 评论（取各自最新快照）
-    likes_vals: List[Optional[int]] = []
-    comments_vals: List[Optional[int]] = []
-    for r in recent:
-        latest = _latest_metric_for_post(conn, int(r["id"]), r.get("content_id"))
-        if latest is None:
-            continue
-        likes_vals.append(latest.get("like_count"))
-        comments_vals.append(latest.get("comment_num"))
-    avg_like_count = _mean(likes_vals)
-    avg_comment_num = _mean(comments_vals)
-    low_engagement = (
-        (avg_like_count is not None and avg_like_count < 1.0)
-        or (avg_comment_num is not None and avg_comment_num < 0.5)
-    )
-
-    warnings: List[Dict[str, str]] = []
-    if same_ending_warn:
-        display_type = trail_type if trail_len == best_len else best_type
-        warnings.append({
-            "key": "same_ending",
-            "level": "warn",
-            "message": (
-                f"最近 {recent_count} 篇里有连续 {best_len} 篇结尾类型相同"
-                f"（{display_type or '未知'}），建议换换结尾方式"
-            ),
-        })
-    if topic_reuse_warn:
-        top_topic = topic_list[0]
-        top_label = top_topic.get("topic_title") or top_topic.get("topic_id") or "某话题"
-        warnings.append({
-            "key": "topic_reuse",
-            "level": "warn",
-            "message": (
-                f"最近 {recent_count} 篇里话题「{top_label}」出现 {max_topic_count} 次，"
-                "注意话题复用"
-            ),
-        })
-    if empty_position_warn:
-        warnings.append({
-            "key": "empty_position",
-            "level": "warn",
-            "message": (
-                f"最近 {recent_count} 篇中 {empty_count} 篇摘要包含「空仓」"
-                f"（{empty_ratio * 100:.0f}%），注意表达多样性"
-            ),
-        })
-    if low_engagement:
-        like_txt = "—" if avg_like_count is None else f"{avg_like_count:.1f}"
-        comment_txt = "—" if avg_comment_num is None else f"{avg_comment_num:.1f}"
-        warnings.append({
-            "key": "low_engagement",
-            "level": "warn",
-            "message": (
-                f"近 {recent_count} 篇平均点赞 {like_txt}、评论 {comment_txt}，"
-                "互动偏低，注意复盘内容质量"
-            ),
-        })
-
-    recent_items = [
-        {
-            "id": r.get("id"),
-            "post_date": r.get("post_date"),
-            "status": r.get("status"),
-            "format_type": r.get("format_type"),
-            "ending_type": r.get("ending_type"),
-            "topic_id": r.get("topic_id"),
-            "topic_title": r.get("topic_title"),
-            "summary": r.get("summary"),
-            "has_images": r.get("has_images"),
-        }
-        for r in recent
-    ]
-
-    anti_bot = {
-        "recent_count": recent_count,
-        "same_ending_type": trail_type if trail_len == best_len else best_type,
-        "same_ending_streak": best_len,
-        "same_ending": {
-            "ending_type": trail_type if trail_len == best_len else best_type,
-            "max_streak": best_len,
-            "trailing_streak": trail_len,
-            "trailing_type": trail_type,
-            "warn": same_ending_warn,
-        },
-        "topic_max_count": max_topic_count,
-        "topic_reuse": {
-            "max_count": max_topic_count,
-            "topics": topic_list,
-            "repeated": repeated_topics,
-            "warn": topic_reuse_warn,
-        },
-        "empty_position_count": empty_count,
-        "empty_position_total": recent_count,
-        "empty_position_ratio": empty_ratio,
-        "empty_position": {
-            "count": empty_count,
-            "total": recent_count,
-            "ratio": empty_ratio,
-            "warn": empty_position_warn,
-        },
-        "avg_interval_min": avg_interval_min,
-        "avg_like_count": avg_like_count,
-        "avg_comment_num": avg_comment_num,
-        "low_engagement": low_engagement,
-        "low_engagement_threshold": {"avg_like_count": 1.0, "avg_comment_num": 0.5},
-        "warnings": warnings,
-        "recent_posts": recent_items,
-    }
-
-    return {
-        "generated_at": now_iso(),
-        "by_label": by_label,
-        "by_format_type": by_format_type,
-        "by_has_images": by_has_images,
-        "by_topic_alive": by_topic_alive,
-        "anti_bot": anti_bot,
-        "reminders": warnings,
-    }
-
-
-# ---------------------------------------------------------------------------
 # 评论列表 / 受控动作
 # ---------------------------------------------------------------------------
-
-def _comment_action_counts(conn: sqlite3.Connection) -> Dict[str, int]:
-    counts: Dict[str, int] = {a: 0 for a in COMMENT_ACTION_VALUES}
-    for row in conn.execute("SELECT action, COUNT(*) AS c FROM comments GROUP BY action"):
-        counts[str(row["action"])] = int(row["c"])
-    return counts
-
-
-def comment_bucket_counts(conn: sqlite3.Connection) -> Dict[str, int]:
-    """返回 all / human / queue / done 四个分组的评论数量。"""
-    _ensure_row_factory(conn)
-    by_action = _comment_action_counts(conn)
-    return {
-        "all": sum(by_action.values()),
-        "human": by_action.get("new", 0) + by_action.get("needs_human", 0),
-        "queue": by_action.get("pending_reply", 0),
-        "done": by_action.get("replied", 0) + by_action.get("ignored", 0),
-    }
-
 
 def list_comments(
     conn: sqlite3.Connection,
@@ -1286,121 +837,3 @@ def update_comment_action(
         if dt is not None:
             result["seconds_until_reply"] = int((dt - now_dt).total_seconds())
     return result
-
-
-# ---------------------------------------------------------------------------
-# 健康 / 日志 / 话题 / 告警
-# ---------------------------------------------------------------------------
-
-def list_health_and_logs(
-    conn: sqlite3.Connection,
-    step_name: Optional[str] = None,
-    status: Optional[str] = None,
-    limit: int = 100,
-) -> Dict[str, Any]:
-    """健康检查（最新 + 历史）、step_runs、alerts、topics（含下架高亮）。"""
-    _ensure_row_factory(conn)
-    lim = _clamp_limit(limit)
-
-    if status is not None and str(status).strip() != "":
-        status = str(status).strip()
-        if status not in ("ok", "warn", "error", "skipped"):
-            raise ValueError(
-                "无效的步骤状态：" + status + "；仅支持 ok / warn / error / skipped"
-            )
-    else:
-        status = None
-    if step_name is not None:
-        step_name = str(step_name).strip() or None
-
-    health_map = _latest_health_map(conn)
-    health_latest = list(health_map.values())
-    health_overall = _worst_status([r.get("status") for r in health_latest])
-
-    health_history: List[Dict[str, Any]] = []
-    for row in conn.execute(
-        "SELECT * FROM system_health ORDER BY checked_at DESC, id DESC LIMIT ?", (lim,)
-    ).fetchall():
-        item = dict(row)
-        item["raw"] = _parse_json_safe(item.get("raw_json"))
-        health_history.append(item)
-
-    clauses: List[str] = []
-    params: List[Any] = []
-    if step_name:
-        clauses.append("step_name = ?")
-        params.append(step_name)
-    if status:
-        clauses.append("status = ?")
-        params.append(status)
-    where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
-    step_runs = [
-        dict(r)
-        for r in conn.execute(
-            f"SELECT * FROM step_runs {where} ORDER BY started_at DESC, id DESC LIMIT ?",
-            params + [lim],
-        ).fetchall()
-    ]
-    step_names = [
-        str(r["step_name"])
-        for r in conn.execute(
-            "SELECT DISTINCT step_name FROM step_runs ORDER BY step_name"
-        ).fetchall()
-    ]
-
-    alerts = [
-        dict(r)
-        for r in conn.execute(
-            "SELECT * FROM alerts ORDER BY created_at DESC, id DESC LIMIT ?",
-            (min(lim, 200),),
-        ).fetchall()
-    ]
-    alert_counts: Dict[str, int] = {s: 0 for s in ("pending", "sent", "failed", "suppressed")}
-    for row in conn.execute("SELECT sent_status, COUNT(*) AS c FROM alerts GROUP BY sent_status"):
-        alert_counts[str(row["sent_status"])] = int(row["c"])
-
-    dead_rows = conn.execute(
-        "SELECT * FROM topics WHERE is_alive = 0 "
-        "ORDER BY COALESCE(last_missing_at, last_seen_at, first_seen_at, '') DESC, id DESC"
-    ).fetchall()
-    dead_topics: List[Dict[str, Any]] = []
-    for r in dead_rows:
-        item = dict(r)
-        item["is_dead"] = True
-        dead_topics.append(item)
-
-    topic_rows = conn.execute(
-        "SELECT * FROM topics ORDER BY is_alive ASC, "
-        "COALESCE(last_missing_at, last_seen_at, first_seen_at, '') DESC, id DESC LIMIT ?",
-        (lim,),
-    ).fetchall()
-    topics: List[Dict[str, Any]] = []
-    for r in topic_rows:
-        item = dict(r)
-        item["is_dead"] = item.get("is_alive") == 0
-        topics.append(item)
-
-    topic_counts_row = conn.execute(
-        "SELECT "
-        "COALESCE(SUM(CASE WHEN is_alive = 0 THEN 1 ELSE 0 END), 0) AS dead, "
-        "COALESCE(SUM(CASE WHEN is_alive = 1 THEN 1 ELSE 0 END), 0) AS alive "
-        "FROM topics"
-    ).fetchone()
-    alive_n = int(topic_counts_row["alive"]) if topic_counts_row is not None else 0
-    dead_n = int(topic_counts_row["dead"]) if topic_counts_row is not None else 0
-
-    return {
-        "generated_at": now_iso(),
-        "health_overall": health_overall,
-        "health_latest": health_latest,
-        "health_history": health_history,
-        "step_runs": step_runs,
-        "step_names": step_names,
-        "alerts": alerts,
-        "alert_counts": alert_counts,
-        "pending_alerts": alert_counts["pending"],
-        "topics": topics,
-        "dead_topics": dead_topics,
-        "topic_counts": {"alive": alive_n, "dead": dead_n, "total": alive_n + dead_n},
-        "filters": {"step_name": step_name, "status": status, "limit": lim},
-    }

@@ -9,6 +9,7 @@
 
 from __future__ import annotations
 
+import inspect
 import json
 import random
 import re
@@ -17,7 +18,9 @@ import time
 from datetime import datetime, timedelta
 from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
+from . import capture as capture_mod
 from . import db as dbmod
+from . import prompts_loader
 from .config import Config, get_tz, now_iso, parse_datetime, to_iso
 from .llm import extract_json
 from .market import fetch_market_snapshot, format_snapshot_for_prompt
@@ -57,51 +60,15 @@ STEP_REVIEW = "pipeline_review"
 STEP_GATE = "pipeline_gate"
 STEP_PREPARE = "pipeline_prepare"
 
-PLAN_SYSTEM = (
-    "你是 OKX 星球的资深中文交易内容编辑与排期助手，账号人设是 4 年实盘交易者"
-    "（BTC/ETH 现货+低杠杆合约，强调风控与个人判断）。"
-    "你只输出合法 JSON，不输出 markdown 代码围栏或任何解释文字，不编造数据。"
-)
-
-OUTLINE_SYSTEM = (
-    "你是 OKX 星球的中文交易内容资深策划。你只输出合法 JSON 结构骨架，"
-    "不要 markdown 代码围栏或解释文字；骨架只规划结构与角度，不编造具体数据。"
-)
-
-OUTLINE_RUBRIC = (
-    "请作为独立盲评评委，按以下标准选出最自然、最像真人交易者、最不易被判模板的一个结构骨架：\n"
-    "1) 最像真实交易者在社区随手发帖，不是论文/模板填空，没有「剧本一/维度一/首先其次」这类论文骨架；\n"
-    "2) 开头钩子自然且有判断或反差数字，不套路；\n"
-    "3) 叙事顺序与数据切入点贴合本篇话题/素材，且与最近 8 篇常见结构有明显差异；\n"
-    "4) 能为「个人判断 + 失效条件 + 一手细节/公开数据」留出自然位置，不需编造经历；\n"
-    "5) 符合 ≤500 字短帖节奏，不依赖冒号标签、问答体或夸张营销话术。"
-)
-
-DRAFT_SYSTEM = (
-    "你是 OKX 星球上一位 4 年实盘交易者，用中文写 BTC/ETH 短帖。"
-    "你说话像真人在群里随手打字或记笔记：第一人称、具体时间与价位、句子长短不齐，"
-    "有自己的判断和失效条件，不写套话、不编造数据与经历。只输出帖子正文，不要解释。"
-)
-
-DRAFT_RUBRIC = (
-    "请作为独立盲评评委，按以下标准选出更好的一篇初稿：\n"
-    "1) 更像真人在聊天/记笔记，语气自然，没有 AI 味和套话（如「综合来看」「值得注意的是」「总而言之」）；\n"
-    "2) 严格贴合选定结构与大纲，有自己的判断、失效条件，数字与行情快照一致、不编造；\n"
-    "3) 排版自然：长短段错落、少列表少 emoji，没有冒号标签小标题、没有问答体/自问自答；\n"
-    "4) 合规完整：有风险提示句，不喊单、不承诺收益、不诱导互动、不站外引流、不编造持仓；\n"
-    "5) 中文正文 ≤500 字，$币种 ≤3、#话题 ≤1 且原样出现，话题贴合正文。"
-)
-
-REVIEW_SYSTEM = (
-    "你是一名严格、独立的审稿人，与写稿阶段完全隔离，不知道任何写稿推理过程。"
-    "你只依据给定的当前正文、发布日、行情快照、近期历史与规范逐项挑错，不从宽放行。"
-    "只输出合法 JSON，不要 markdown 代码围栏或解释文字。"
-)
-
-REWRITE_SYSTEM = (
-    "你是 OKX 星球的中文交易内容作者。请针对审稿意见做定向修改，保留合格内容，"
-    "只输出修改后的完整帖子正文，不要解释、不要 markdown 代码围栏。"
-)
+# 提示词已拆到 automation/prompts/*.md，经 prompts_loader 按配置目录加载渲染。
+# 这里保留模块级常量作为向后兼容别名（调用处会按 config.prompts_dir 动态加载）。
+PLAN_SYSTEM = prompts_loader.load_prompt("pipeline_plan_system")
+OUTLINE_SYSTEM = prompts_loader.load_prompt("pipeline_outline_system")
+OUTLINE_RUBRIC = prompts_loader.load_prompt("pipeline_outline_rubric")
+DRAFT_SYSTEM = prompts_loader.load_prompt("pipeline_draft_system")
+DRAFT_RUBRIC = prompts_loader.load_prompt("pipeline_draft_rubric")
+REVIEW_SYSTEM = prompts_loader.load_prompt("pipeline_review_system")
+REWRITE_SYSTEM = prompts_loader.load_prompt("pipeline_rewrite_system")
 
 
 class PipelineError(RuntimeError):
@@ -852,51 +819,35 @@ def plan_day(
             f"｜币种={','.join(m.get('coin_tags') or [])}"
         )
 
-    prompt = "\n".join([
-        f"请为 OKX 星球账号规划 {post_date} 的发帖日计划。",
-        "",
-        "【硬性排期要求】",
-        f"- 篇数：{min_posts}–{max_posts} 篇（不要超出范围）。",
-        f"- 任意两篇间隔 ≥ {min_interval} 分钟；不要排整点（分钟带随机抖动，如 09:17、11:42）。",
-        f"- 静默时段 {quiet_start}–{quiet_end} 内不得发布；时间均在 {post_date} 当天（UTC+8）。",
-        "- 最近 2 条内不重复结尾（问句 / 陈述）；has_images 不要连续 3 篇相同（有时加图、有时不加）。",
-        "- 话题只能从下方存活话题中选，累计已用 ≥2 次或标注不可用的不再使用；每条最多 1 个话题，尽量都挂 1 个贴合话题。",
-        "- 内容类型掺着来，别连续 3 篇同一种；避开最近 12 篇用过的题材、钩子、格式与时间点。",
-        "- 每条给出明确角度/核心判断（summary），有可用的新数据或新事实切入点；不编造经历/持仓/数字。",
-        "",
-        "【写作与合规底线】",
-        guidelines.get("summary", ""),
-        "",
-        "【最近帖子与累计上下文】",
-        format_recent_context_for_prompt(ctx),
-        "",
-        "【候选话题（仅存活，按热度排序）】",
-        "\n".join(topic_lines) if topic_lines else "（暂无存活话题，topic_id/topic_title 可留空）",
-        "",
-        "【近 24h 素材】",
-        "\n".join(material_lines) if material_lines else "（暂无近 24h 素材，可基于常规盘面/数据选题）",
-        "",
-        "【输出 JSON 格式（只输出 JSON，不要解释）】",
-        "{",
-        '  "posts": [',
-        "    {",
-        f'      "target_at": "{post_date}T09:17:00+08:00",',
-        '      "format_type": "盘面 A1 关键位速评",',
-        '      "ending_type": "问句 或 陈述",',
-        '      "topic_id": "话题id或空字符串",',
-        '      "topic_title": "话题中文标题或空字符串",',
-        '      "topic_source": "常规盘面 / 事件 / 数据 / 热点 / 其他",',
-        '      "has_images": 0,',
-        '      "summary": "这一条的核心角度与判断（1-2句）",',
-        '      "first_hand_note": "可核验的一手观察/公开数据切入点，没有写空字符串"',
-        "    }",
-        "  ]",
-        "}",
-    ])
+    prompt = prompts_loader.render_prompt(
+        "pipeline_plan_user",
+        {
+            "post_date": post_date,
+            "min_posts": min_posts,
+            "max_posts": max_posts,
+            "min_interval": min_interval,
+            "quiet_start": quiet_start,
+            "quiet_end": quiet_end,
+            "guidelines_summary": guidelines.get("summary", ""),
+            "recent_context": format_recent_context_for_prompt(ctx),
+            "topic_lines": (
+                "\n".join(topic_lines)
+                if topic_lines
+                else "（暂无存活话题，topic_id/topic_title 可留空）"
+            ),
+            "material_lines": (
+                "\n".join(material_lines)
+                if material_lines
+                else "（暂无近 24h 素材，可基于常规盘面/数据选题）"
+            ),
+        },
+        config=config,
+    )
 
     # 3) 调 LLM 生成计划 JSON
     try:
-        raw_plan = llm.generate_json(prompt, system=PLAN_SYSTEM, effort="max")
+        plan_system = prompts_loader.load_prompt("pipeline_plan_system", config)
+        raw_plan = llm.generate_json(prompt, system=plan_system, effort="max")
     except Exception as e:  # noqa: BLE001
         return _finish(
             "error",
@@ -1124,51 +1075,30 @@ def run_outline(
             f" 简介：{_clip(topic.get('description'), 150)}"
         )
 
-    task_prompt = "\n".join([
-        "请为下面这篇 OKX 星球短帖设计一个结构骨架（只规划结构与角度，不写具体正文、不编造数据）。",
-        "",
-        "【帖子元信息】",
-        _format_post_meta(post),
-        "",
-        "【对应话题】",
-        topic_line,
-        "",
-        "【可用素材（近期采集，引用需核对真实数字）】",
-        "\n".join(material_lines) if material_lines else "（暂无素材；可基于公开行情数据与个人判断，不要编造经历）",
-        "",
-        "【最近 8 篇历史（避免雷同：钩子、叙事顺序、数据切入点、分段方式都要换）】",
-        format_recent_context_for_prompt(ctx),
-        "",
-        "【写作与合规规范摘要】",
-        guidelines.get("summary", ""),
-        "",
-        "【骨架要求】",
-        "- 结构必须避开最近 8 篇的常见写法，换一个自然开头钩子（≤30 字）、不同的叙事顺序和不同的数据切入点；",
-        "- 像真人交易者在社区随手发的帖子，不要论文式「剧本一/维度一/首先其次」；",
-        "- 预留「我的判断 + 失效条件」的位置，盘面类预留现价/关键位/计划+止损自然段落；",
-        "- 结尾按元信息要求（问句或陈述），不硬造金句；不用冒号标签小标题、不用问答体；",
-        "- 若某种格式家族最近 2 条已用过，请优先换非同类写法。",
-        "",
-        "【输出 JSON 格式（只输出 JSON）】",
-        "{",
-        '  "structure_name": "骨架/写法名称（如 先给结论再拆数据）",',
-        '  "format_family": "格式家族（盘面/资金/事件/知识/观点等）",',
-        '  "opening_hook": "首句钩子构思（≤30字，不编造数字）",',
-        '  "sections": [',
-        '    {"order": 1, "role": "钩子/事实/判断/计划/收尾", "points": "这一段写什么", "data": "用到什么数据或素材"}',
-        "  ],",
-        '  "data_angles": ["数据切入点1", "切入点2"],',
-        '  "ending_plan": "结尾怎么收（对应问句/陈述）",',
-        '  "estimated_chars": 420',
-        "}",
-    ])
+    task_prompt = prompts_loader.render_prompt(
+        "pipeline_outline_user",
+        {
+            "post_meta": _format_post_meta(post),
+            "topic_line": topic_line,
+            "materials_block": (
+                "\n".join(material_lines)
+                if material_lines
+                else "（暂无素材；可基于公开行情数据与个人判断，不要编造经历）"
+            ),
+            "recent_context": format_recent_context_for_prompt(ctx),
+            "guidelines_summary": guidelines.get("summary", ""),
+        },
+        config=config,
+    )
 
     try:
+        outline_system = prompts_loader.load_prompt("pipeline_outline_system", config)
+        outline_rubric = prompts_loader.load_prompt("pipeline_outline_rubric", config)
         picked = llm.generate_candidates_and_pick(
             task_prompt,
-            OUTLINE_RUBRIC,
+            outline_rubric,
             n=3,
-            system=OUTLINE_SYSTEM,
+            system=outline_system,
             effort="max",
             judge_effort="max",
         )
@@ -1240,6 +1170,7 @@ def _draft_prompt(
     snapshot_text: str,
     guidelines_summary: str,
     recent_ctx_text: str,
+    config: Optional[Config] = None,
 ) -> str:
     outline_text = _json_dumps(outline) if not isinstance(outline, str) else outline
     if len(outline_text) > 2500:
@@ -1253,36 +1184,19 @@ def _draft_prompt(
     topic_title = (post["topic_title"] or "").strip()
     tag_hint = f"正文必须原样包含话题标签 #{topic_title}（只能有这 1 个 # 话题）" if topic_title else "如无指定话题则不硬挂话题标签"
 
-    return "\n".join([
-        "请按下面的骨架写一篇 OKX 星球中文短帖初稿（只输出帖子正文，不要解释、不要 markdown 代码围栏）。",
-        "",
-        "【帖子元信息】",
-        _format_post_meta(post),
-        "",
-        "【选定骨架】",
-        outline_text,
-        "",
-        "【实时行情快照（写进正文的核心数字必须与此一致；缺失项不要编造）】",
-        snapshot_text,
-        "",
-        "【最近 8 篇历史（避免钩子、句式、结论与近期雷同）】",
-        recent_ctx_text,
-        "",
-        "【写作与合规规范摘要】",
-        guidelines_summary,
-        "",
-        "【本篇硬要求】",
-        "- 中文正文 ≤500 字（JS UTF-16 码元，含标签和风险提示句），自然段落、长短不齐，像真人在群里聊天或记笔记；",
-        "- 第一人称、有明确个人判断和失效条件；不编造持仓、收益、经历，不编造数字；空仓可写可不写（写了带止损）；",
-        "- 禁用冒号标签小标题（如「我的看法：」「说人话：」「结论：」），改用「我觉得…」「说白了…」「要我说…」；",
-        "- 不用问答体 / Q&A / 三问三答；不用对仗排比、生造词和「综合来看」「值得注意的是」等套话；",
-        "- 不做具体交易推荐：写第一人称条件计划（如果…我就…，错了就…），不写祈使句荐单、不写目标收益；",
-        "- 不写稳赚/必涨/包回本/保证收益，不诱导互动/关注，不写站外联系方式/链接/二维码/邀请码/返佣；",
-        f"- 结尾要求：{ending_hint}；",
-        f"- 标签：$币种 ≤3；{tag_hint}；",
-        "- 结尾必须有风险提示句：⚠️ 个人观点，不构成投资建议，盈亏自负。（手记类可用「⚠️ 以上为个人交易记录与感悟，不构成投资建议，盈亏自负。」）",
-        "- 相对时间词（今晚/今天/明天/昨晚等）必须与发布日期一致。",
-    ])
+    return prompts_loader.render_prompt(
+        "pipeline_draft_user",
+        {
+            "post_meta": _format_post_meta(post),
+            "outline_text": outline_text,
+            "snapshot_text": snapshot_text,
+            "recent_ctx_text": recent_ctx_text,
+            "guidelines_summary": guidelines_summary,
+            "ending_hint": ending_hint,
+            "tag_hint": tag_hint,
+        },
+        config=config,
+    )
 
 
 def run_draft(
@@ -1331,14 +1245,17 @@ def run_draft(
     task_prompt = _draft_prompt(
         post, outline, snapshot_text, guidelines.get("summary", ""),
         format_recent_context_for_prompt(ctx),
+        config=config,
     )
 
     try:
+        draft_system = prompts_loader.load_prompt("pipeline_draft_system", config)
+        draft_rubric = prompts_loader.load_prompt("pipeline_draft_rubric", config)
         picked = llm.generate_candidates_and_pick(
             task_prompt,
-            DRAFT_RUBRIC,
+            draft_rubric,
             n=2,
-            system=DRAFT_SYSTEM,
+            system=draft_system,
             effort="max",
             judge_effort="max",
         )
@@ -1409,6 +1326,7 @@ def _review_prompt(
     snapshot_text: str,
     guidelines_summary: str,
     recent_texts: List[Dict[str, Any]],
+    config: Optional[Config] = None,
 ) -> str:
     recent_lines = []
     for i, item in enumerate(recent_texts[:10], start=1):
@@ -1417,48 +1335,19 @@ def _review_prompt(
             f"{_clip(item.get('text'), 400)}\n"
             f"--- 近期帖子 #{item.get('id')} 结束 ---"
         )
-    return "\n".join([
-        f"请独立审稿下面这篇 OKX 星球短帖（发布日 {post['post_date'] or ''}，目标时间 {post['target_at'] or '未定'}）。",
-        "",
-        "【帖子元信息】",
-        _format_post_meta(post),
-        "",
-        "【待审正文】",
-        "<<<DRAFT",
-        draft_text,
-        "DRAFT>>>",
-        "",
-        "【实时行情快照（核对正文数字是否一致；缺失项不应被编造）】",
-        snapshot_text,
-        "",
-        "【最近 10 篇历史正文（检查是否雷同：钩子/结构/核心判断/句式）】",
-        "\n".join(recent_lines) if recent_lines else "（暂无历史帖子）",
-        "",
-        "【写作与合规规范摘要】",
-        guidelines_summary,
-        "",
-        "【逐项检查清单（任何一项不过则 pass=false 并写进 issues）】",
-        "1) fact：事实与实时数字一致性（行情数字、时间、来源/日期、不编造持仓/经历/事件）；",
-        "2) judgement：是否有个人判断与失效条件（「如果…就…」「破了…作废」等）；",
-        "3) template：是否又是千篇一律的「空仓等回踩 + 止损」套路、缺乏具体角度或新数据；",
-        "4) compliance：无喊单/无收益承诺/无诱导互动/无站外引流/无联系方式链接二维码/无编造持仓/无隐私；",
-        "5) ai_flavor：去 AI 味——无冒号标签小标题（如「我的看法：」）、无问答体/Q&A、无对仗排比/生造词/套话（综合来看、值得注意的是等）、长短句自然、像真人；",
-        "6) time：相对时间词（今晚/今天/明天/昨晚/本周等）是否与发布日一致、绝对日期是否指对；",
-        "7) similarity：是否与近 10 篇雷同（开头钩子、结构、核心判断、句式）；",
-        "8) format：中文 ≤500 字（JS UTF-16）、$币种 ≤3、#话题 ≤1 且与登记话题原样一致、风险提示句完整、结尾是否符合元信息（最近2条问过则不能问号收尾）、话题是否贴合正文。",
-        "",
-        "【输出 JSON 格式（只输出 JSON，不要解释）】",
-        "{",
-        '  "pass": true,',
-        '  "issues": [',
-        '    {"type": "fact|judgement|template|compliance|ai_flavor|time|similarity|format",',
-        '     "severity": "error|warn", "quote": "原文片段", "problem": "问题", "suggestion": "具体改法"}',
-        "  ],",
-        '  "scores": {"fact": 0-10, "judgement": 0-10, "compliance": 0-10, "naturalness": 0-10, "freshness": 0-10},',
-        '  "summary": "一句话结论"',
-        "}",
-        "只有全部硬项通过时才可 pass=true；有任一 error 级问题必须 pass=false。",
-    ])
+    return prompts_loader.render_prompt(
+        "pipeline_review_user",
+        {
+            "post_date": post["post_date"] or "",
+            "target_at": post["target_at"] or "未定",
+            "post_meta": _format_post_meta(post),
+            "draft_text": draft_text,
+            "snapshot_text": snapshot_text,
+            "recent_block": "\n".join(recent_lines) if recent_lines else "（暂无历史帖子）",
+            "guidelines_summary": guidelines_summary,
+        },
+        config=config,
+    )
 
 
 def _normalize_review_verdict(raw: Any) -> Dict[str, Any]:
@@ -1511,6 +1400,7 @@ def _rewrite_prompt(
     issues: List[Dict[str, Any]],
     snapshot_text: str,
     guidelines_summary: str,
+    config: Optional[Config] = None,
 ) -> str:
     issue_lines = []
     for i, it in enumerate(issues or [], start=1):
@@ -1519,33 +1409,21 @@ def _rewrite_prompt(
             + (f"｜原文：「{_clip(it.get('quote'), 80)}」" if it.get("quote") else "")
             + (f"｜建议：{it.get('suggestion')}" if it.get("suggestion") else "")
         )
-    return "\n".join([
-        "请针对以下审稿意见定向修改这篇 OKX 星球短帖，保留合格部分，只输出修改后的完整正文。",
-        "",
-        "【帖子元信息】",
-        _format_post_meta(post),
-        "",
-        "【当前正文】",
-        "<<<DRAFT",
-        draft_text,
-        "DRAFT>>>",
-        "",
-        "【审稿意见（逐条修正）】",
-        "\n".join(issue_lines) if issue_lines else "（无具体意见，请整体提升自然度与合规性）",
-        "",
-        "【实时行情快照（涉及行情的数字必须与此一致，缺失项不要编造）】",
-        snapshot_text,
-        "",
-        "【写作与合规规范摘要】",
-        guidelines_summary,
-        "",
-        "【修改底线】",
-        "- 正文 ≤500 字（JS UTF-16），$币种 ≤3，#话题 ≤1 且与登记话题原样一致；",
-        "- 保留自己的判断与失效条件，不编造数字/持仓/经历，不做具体交易推荐；",
-        "- 无冒号标签小标题、无问答体、无 AI 味套话；第一人称、长短句自然；",
-        "- 结尾符合元信息要求，并以风险提示句收尾：「⚠️ 个人观点，不构成投资建议，盈亏自负。」；",
-        "- 相对时间词与发布日一致；只输出正文，不要解释或 markdown 代码围栏。",
-    ])
+    return prompts_loader.render_prompt(
+        "pipeline_rewrite_user",
+        {
+            "post_meta": _format_post_meta(post),
+            "draft_text": draft_text,
+            "issue_lines": (
+                "\n".join(issue_lines)
+                if issue_lines
+                else "（无具体意见，请整体提升自然度与合规性）"
+            ),
+            "snapshot_text": snapshot_text,
+            "guidelines_summary": guidelines_summary,
+        },
+        config=config,
+    )
 
 
 def run_review(
@@ -1607,9 +1485,11 @@ def run_review(
     try:
         for round_no in range(1, rounds_max + 1):
             review_prompt = _review_prompt(
-                post, current_text, snapshot_text, guidelines.get("summary", ""), recent_texts
+                post, current_text, snapshot_text, guidelines.get("summary", ""), recent_texts,
+                config=config,
             )
-            verdict_raw = llm.generate_json(review_prompt, system=REVIEW_SYSTEM, effort="max")
+            review_system = prompts_loader.load_prompt("pipeline_review_system", config)
+            verdict_raw = llm.generate_json(review_prompt, system=review_system, effort="max")
             verdict = _normalize_review_verdict(verdict_raw)
             final_verdict = verdict
             rounds.append({
@@ -1623,9 +1503,11 @@ def run_review(
             if verdict["pass"] or round_no >= rounds_max:
                 break
             rewrite = _rewrite_prompt(
-                post, current_text, verdict["issues"], snapshot_text, guidelines.get("summary", "")
+                post, current_text, verdict["issues"], snapshot_text, guidelines.get("summary", ""),
+                config=config,
             )
-            rewrite_res = llm.generate_text(rewrite, system=REWRITE_SYSTEM, effort="max")
+            rewrite_system = prompts_loader.load_prompt("pipeline_rewrite_system", config)
+            rewrite_res = llm.generate_text(rewrite, system=rewrite_system, effort="max")
             new_text = _strip_fences(_llm_text(rewrite_res)).strip()
             if not new_text:
                 raise PipelineError("重写返回空文本")
@@ -1994,6 +1876,41 @@ def run_gate(
 # run_prepare
 # ---------------------------------------------------------------------------
 
+def _call_capture_fn(
+    fn: Callable[..., Any],
+    conn: sqlite3.Connection,
+    config: Config,
+    post_id: int,
+) -> Any:
+    """兼容 (conn, config, post_id) / (conn, config, **ctx) / () 等截图回调写法。"""
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return fn(conn, config, post_id)
+    params = sig.parameters
+    has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+    has_var_pos = any(p.kind == inspect.Parameter.VAR_POSITIONAL for p in params.values())
+    positional = [
+        p for p in params.values()
+        if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+    ]
+    if has_var_pos or len(positional) >= 2:
+        args: List[Any] = [conn, config]
+    elif len(positional) == 1:
+        args = [conn]
+    else:
+        args = []
+    consumed = {p.name for p in positional[: len(args)]}
+    kwargs: Dict[str, Any] = {}
+    extras = {"post_id": int(post_id), "now": _now(config)}
+    for key, value in extras.items():
+        if key in consumed:
+            continue
+        if has_var_kw or key in params:
+            kwargs[key] = value
+    return fn(*args, **kwargs)
+
+
 def run_prepare(
     conn: sqlite3.Connection,
     config: Config,
@@ -2004,6 +1921,7 @@ def run_prepare(
     api_client: Any = None,
     max_review_rounds: int = 3,
     check_topic_online: bool = True,
+    capture_fn: Any = None,
 ) -> Dict[str, Any]:
     """按顺序串联 outline -> draft -> review -> gate；任一步失败立即中止并保留当前状态。"""
     started_iso = _now(config)
@@ -2075,11 +1993,71 @@ def run_prepare(
             f"prepare 停在 gate：{len(res.get('errors') or [])} 个错误",
         )
 
-    return _finish(
-        "ok", None,
-        {"final_text": res.get("final_text"), "warnings": res.get("warnings") or []},
-        "prepare 全流程通过，已停在 ready（未发帖）",
-    )
+    gate_warnings: List[str] = list(res.get("warnings") or [])
+    payload: Dict[str, Any] = {"final_text": res.get("final_text"), "warnings": gate_warnings}
+    summary = "prepare 全流程通过，已停在 ready（未发帖）"
+
+    # 可选自动截图：gate 通过且 has_images=1、image_paths_json 为空、功能开启时尝试。
+    # 至少截到 2 张合格图片才算成功；不足 2 张不回滚 ready 文本，
+    # 只在 warnings / 返回值 / step_runs 标注（后续到点发布前调度器会再次尝试）。
+    if capture_fn is not False:
+        try:
+            post_row = conn.execute(
+                "SELECT * FROM posts WHERE id = ?", (int(post_id),)
+            ).fetchone()
+        except Exception:  # noqa: BLE001
+            post_row = None
+        if post_row is not None and capture_mod.needs_auto_capture(post_row, config):
+            cap_res: Any
+            try:
+                cap_callable = (
+                    capture_mod.capture_for_post if capture_fn is None else capture_fn
+                )
+                cap_res = _call_capture_fn(cap_callable, conn, config, int(post_id))
+            except Exception as e:  # noqa: BLE001
+                cap_res = {
+                    "ok": False,
+                    "paths": [],
+                    "errors": [f"{type(e).__name__}: {e}"],
+                    "warnings": [],
+                    "targets": [],
+                }
+            if not isinstance(cap_res, Mapping):
+                cap_res = {
+                    "ok": bool(cap_res),
+                    "paths": [],
+                    "errors": [] if cap_res else ["截图结果异常"],
+                    "warnings": [],
+                    "targets": [],
+                }
+            cap_info = dict(cap_res)
+            steps["capture"] = cap_info
+            payload["capture"] = cap_info
+            cap_paths = list(cap_info.get("paths") or [])
+            cap_warnings = [str(w) for w in (cap_info.get("warnings") or [])]
+            cap_ok = (
+                bool(cap_info.get("ok"))
+                and len(cap_paths) >= capture_mod.MIN_CAPTURE_PATHS
+            )
+            if cap_ok:
+                payload["image_paths"] = cap_paths
+                payload["warnings"] = gate_warnings + cap_warnings
+                summary = (
+                    f"prepare 全流程通过，已停在 ready（未发帖，自动截图 {len(cap_paths)} 张）"
+                )
+            else:
+                cap_errors = [str(e) for e in (cap_info.get("errors") or []) if str(e)]
+                if not cap_errors and cap_paths:
+                    cap_errors = [
+                        f"只截到 {len(cap_paths)} 张（至少需要 "
+                        f"{capture_mod.MIN_CAPTURE_PATHS} 张）"
+                    ]
+                reason_text = "；".join(cap_errors) if cap_errors else "未知错误"
+                warn = f"自动截图失败（未写入配图路径，ready 文本保留）：{reason_text}"
+                payload["warnings"] = gate_warnings + [warn] + cap_warnings
+                summary = "prepare 全流程通过，已停在 ready（未发帖；自动截图失败已记 warning）"
+
+    return _finish("ok", None, payload, summary)
 
 
 __all__ = [

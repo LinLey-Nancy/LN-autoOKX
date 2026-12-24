@@ -18,6 +18,7 @@
 
 from __future__ import annotations
 
+import html as _html
 import inspect
 import json
 import logging
@@ -31,7 +32,9 @@ import time
 from datetime import datetime, timedelta
 from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple
 
+from . import capture as capture_mod
 from . import db as dbmod
+from . import prompts_loader
 from . import publisher as publisher_mod
 from .config import Config, get_tz, now_iso, parse_datetime, to_iso
 
@@ -45,21 +48,9 @@ REPLY_DELAY_MIN_MIN = 8
 REPLY_DELAY_MAX_MIN = 45
 DEFAULT_REPLY_TIMEOUT_SEC = 120.0
 
-REPLY_CLASSIFY_SYSTEM = (
-    "你是 OKX 星球账号的评论区值守助手。请对用户评论做单标签分类，只输出合法 JSON，"
-    "不要 markdown 代码围栏或解释文字：\n"
-    "normal=正常提问/讨论/反对；correction=指出正文数据或事实错误；"
-    "abuse=辱骂/挑衅/人身攻击；spam=广告/引流/灌水/联系方式；"
-    "risk=可能涉及维权、举报、被骗、法律、隐私、自残等需要人工处理的风险。\n"
-    "返回格式：{\"classification\":\"normal|correction|abuse|spam|risk\",\"reason\":\"简短中文理由\"}"
-)
-
-REPLY_DRAFT_SYSTEM = (
-    "你是 OKX 星球上一位 4 年实盘交易者，正在回复评论区。用简体中文写一条简短自然的回复草稿："
-    "像真人在评论区聊天，20~80 字，回应对方具体观点或数据，不敷衍、不套话；"
-    "不要每条都反问，不嘲讽不挑衅，不承诺收益，不荐单，不写联系方式/链接/引流，"
-    "不复制模板。只输出回复正文，不要解释、不要引号、不要 markdown。"
-)
+# 提示词已拆到 automation/prompts/*.md；保留模块级常量作为向后兼容别名。
+REPLY_CLASSIFY_SYSTEM = prompts_loader.load_prompt("replies_classify_system")
+REPLY_DRAFT_SYSTEM = prompts_loader.load_prompt("replies_draft_system")
 
 # ---------------------------------------------------------------------------
 # 规则预筛 / 兜底分类
@@ -192,23 +183,30 @@ def _call_llm_method(fn: Callable[..., Any], prompt: str, system: str, effort: s
     return fn(prompt, **kwargs)
 
 
-def _classify_with_llm(llm: Any, text: str, post_text: str) -> Tuple[Optional[str], Optional[str], Optional[str]]:
+def _classify_with_llm(
+    llm: Any,
+    text: str,
+    post_text: str,
+    config: Optional[Config] = None,
+) -> Tuple[Optional[str], Optional[str], Optional[str]]:
     """调用 LLM 分类，返回 (label, reason, error)。
 
     label 为五类之一或 None；error 非空表示 LLM 调用/解析彻底失败。
     """
-    prompt = (
-        "【帖子正文】\n"
-        + (post_text or "（无）")[:400]
-        + "\n\n【待分类评论】\n"
-        + (text or "")[:500]
-        + "\n\n请只输出 JSON：{\"classification\":\"normal|correction|abuse|spam|risk\",\"reason\":\"...\"}"
+    prompt = prompts_loader.render_prompt(
+        "replies_classify_user",
+        {
+            "post_text": (post_text or "（无）")[:400],
+            "comment_text": (text or "")[:500],
+        },
+        config=config,
     )
     try:
+        classify_system = prompts_loader.load_prompt("replies_classify_system", config)
         if hasattr(llm, "generate_json"):
-            res = _call_llm_method(llm.generate_json, prompt, REPLY_CLASSIFY_SYSTEM, "max")
+            res = _call_llm_method(llm.generate_json, prompt, classify_system, "max")
         else:
-            raw = _llm_text(_call_llm_method(llm.generate_text, prompt, REPLY_CLASSIFY_SYSTEM, "max"))
+            raw = _llm_text(_call_llm_method(llm.generate_text, prompt, classify_system, "max"))
             res = _extract_json_loose(_strip_fences(raw))
             if res is None:
                 res = raw
@@ -234,20 +232,21 @@ def _generate_reply_draft(
     post_text: str,
     comment_text: str,
     author: str,
+    config: Optional[Config] = None,
 ) -> Tuple[str, Optional[str]]:
     """生成简短自然的回复草稿，返回 (reply_text, error)。"""
-    prompt = (
-        "【帖子正文】\n"
-        + (post_text or "（无）")[:400]
-        + "\n\n【评论者】\n"
-        + (author or "匿名")
-        + "\n【评论内容】\n"
-        + (comment_text or "")[:500]
-        + "\n\n请写一条可以直接发在评论区的简短回复（20~80 字），回应对方具体观点，"
-        "像真人聊天，不要每条都反问，不要套话。"
+    prompt = prompts_loader.render_prompt(
+        "replies_draft_user",
+        {
+            "post_text": (post_text or "（无）")[:400],
+            "author": author or "匿名",
+            "comment_text": (comment_text or "")[:500],
+        },
+        config=config,
     )
     try:
-        res = _call_llm_method(llm.generate_text, prompt, REPLY_DRAFT_SYSTEM, "max")
+        draft_system = prompts_loader.load_prompt("replies_draft_system", config)
+        res = _call_llm_method(llm.generate_text, prompt, draft_system, "max")
     except Exception as e:  # noqa: BLE001
         return "", f"{type(e).__name__}: {e}"
     text = _strip_fences(_llm_text(res)).strip()
@@ -327,7 +326,7 @@ def _enqueue_comment_alert(
     try:
         aid = dbmod.enqueue_alert(
             conn, dedupe_key, level=level, title=title, body=body,
-            channel="dashboard", now=now_s,
+            channel="telegram", now=now_s,
         )
     except Exception:  # noqa: BLE001
         return False
@@ -346,6 +345,7 @@ def classify_and_queue_comments(
     limit: int = 20,
     rng: Optional[random.Random] = None,
     now: Any = None,
+    notify_client: Optional[Any] = None,
 ) -> Dict[str, Any]:
     """分类未处理评论并写入动作/回复草稿/延迟队列，返回统计。"""
     started_iso = now_iso(getattr(config, "tz", None))
@@ -408,7 +408,7 @@ def classify_and_queue_comments(
             classification = rule_classify(text)
             source = "rules"
         else:
-            label, reason, err = _classify_with_llm(llm, text, post_text)
+            label, reason, err = _classify_with_llm(llm, text, post_text, config=config)
             if label is None:
                 fallback = rule_classify(text)
                 if fallback in ("abuse", "spam", "correction", "risk"):
@@ -422,13 +422,6 @@ def classify_and_queue_comments(
                         conn, row_id, action="needs_human", planned_reply_at=None,
                         reply_status="classify_failed", updated_at=now_s,
                     )
-                    if _enqueue_comment_alert(
-                        conn, f"comment_classify_failed:{comment_id}", "warn",
-                        f"评论分类失败，已转人工：{comment_id}",
-                        f"content_id={content_id}；{_clip(text, 120)}；{err or ''}",
-                        now_s,
-                    ):
-                        stats["alerts_created"] += 1
                     item.update({"classification": None, "action": "needs_human"})
                     stats["items"].append(item)
                     continue
@@ -458,19 +451,6 @@ def classify_and_queue_comments(
                 planned_reply_at=None, updated_at=now_s,
             )
             stats["needs_human"] += 1
-            key = f"comment_{classification}:{comment_id}"
-            level = "error" if classification == "risk" else "warn"
-            title = (
-                f"高风险评论需人工处理：{author}（{comment_id}）"
-                if classification == "risk"
-                else f"评论可能指出错误，需人工确认：{author}（{comment_id}）"
-            )
-            body = (
-                f"content_id={content_id}；评论：{_clip(text, 200)}"
-                + (f"；用户：{author}" if author else "")
-            )
-            if _enqueue_comment_alert(conn, key, level, title, body, now_s):
-                stats["alerts_created"] += 1
             item.update({"classification": classification, "action": "needs_human", "source": source})
             stats["items"].append(item)
             continue
@@ -479,7 +459,9 @@ def classify_and_queue_comments(
         reply_text = ""
         draft_err: Optional[str] = None
         if llm is not None:
-            reply_text, draft_err = _generate_reply_draft(llm, post_text, text, author)
+            reply_text, draft_err = _generate_reply_draft(
+                llm, post_text, text, author, config=config
+            )
         else:
             draft_err = "未提供 LLM，无法生成回复草稿"
 
@@ -492,13 +474,6 @@ def classify_and_queue_comments(
                 reply_text=None, planned_reply_at=None,
                 reply_status="draft_failed", updated_at=now_s,
             )
-            if _enqueue_comment_alert(
-                conn, f"reply_draft_failed:{comment_id}", "warn",
-                f"回复草稿生成失败，已转人工：{comment_id}",
-                f"content_id={content_id}；{_clip(text, 120)}；{draft_err or ''}",
-                now_s,
-            ):
-                stats["alerts_created"] += 1
             item.update({
                 "classification": "normal", "action": "needs_human", "source": source,
             })
@@ -532,6 +507,20 @@ def classify_and_queue_comments(
                 "classification": "normal", "action": "needs_human", "source": source,
             })
         stats["items"].append(item)
+
+    # 所有新处理且非 abuse/spam 的评论合并成一条 TG 消息（分块 + 底部按钮）
+    notifiable_ids = [
+        int(it["id"])
+        for it in stats["items"]
+        if it.get("id") is not None and it.get("classification") not in ("abuse", "spam")
+    ]
+    if notifiable_ids:
+        notify_res = send_comment_notifications(
+            conn, config, notifiable_ids, client=notify_client, now=now_s
+        )
+        stats["notify"] = notify_res
+        if notify_res.get("status") == "error":
+            logger.warning("新评论 TG 推送失败：%s", notify_res.get("error"))
 
     if stats["processed"] > 0:
         try:
@@ -765,6 +754,283 @@ def execute_due_replies(
     return base
 
 
+# ---------------------------------------------------------------------------
+# 3. 新评论统一推送（一条消息、分块、底部每条评论三个按钮）
+# ---------------------------------------------------------------------------
+
+_COMMENT_CLASS_LABELS: Dict[str, str] = {
+    "normal": "普通",
+    "correction": "可能指出错误",
+    "risk": "高风险",
+    "unclassified": "未分类",
+    "abuse": "辱骂",
+    "spam": "广告/灌水",
+}
+_NUM_MARKS = "①②③④⑤⑥⑦⑧⑨⑩⑪⑫⑬⑭⑮⑯⑰⑱⑲⑳"
+
+
+def _tg_configured(config: Config) -> bool:
+    return bool(
+        str(getattr(config, "tg_bot_token", "") or "").strip()
+        and str(getattr(config, "tg_chat_id", "") or "").strip()
+    )
+
+
+def _hh_esc(value: Any) -> str:
+    return _html.escape("" if value is None else str(value), quote=False)
+
+
+def build_comment_notification(
+    conn: sqlite3.Connection,
+    comment_row_ids: List[int],
+) -> Tuple[str, Optional[Dict[str, Any]]]:
+    """把一批新评论拼成一条 TG（HTML）消息文本 + 底部 inline 按钮（每条评论三个按钮）。"""
+    if conn.row_factory is None:
+        conn.row_factory = sqlite3.Row
+    ids = [int(x) for x in (comment_row_ids or [])]
+    if not ids:
+        return "", None
+    marks = ",".join("?" for _ in ids)
+    rows = conn.execute(
+        "SELECT c.*, p.id AS post_id, p.summary AS post_summary, p.topic_title AS post_topic_title "
+        "FROM comments c LEFT JOIN posts p ON p.content_id = c.content_id "
+        f"WHERE c.id IN ({marks})",
+        ids,
+    ).fetchall()
+    by_id = {int(r["id"]): r for r in rows}
+    ordered = [by_id[i] for i in ids if i in by_id]
+    if not ordered:
+        return "", None
+
+    lines = [f"💬 <b>新评论（{len(ordered)} 条）</b>"]
+    keyboard: List[List[Dict[str, str]]] = []
+    for idx, row in enumerate(ordered, 1):
+        mark = _NUM_MARKS[idx - 1] if idx <= len(_NUM_MARKS) else f"{idx}."
+        cls = str(row["classification"] or "unclassified")
+        cls_label = _COMMENT_CLASS_LABELS.get(cls, cls)
+        author = str(row["author_name"] or "匿名")
+        lines.append("━━━━━━━━━━━━")
+        lines.append(f"<b>{mark} {_hh_esc(author)}</b> · {_hh_esc(cls_label)}（{_hh_esc(cls)}）")
+        lines.append(f"comment_id=<code>{_hh_esc(row['comment_id'])}</code>")
+        post_id = _row_get(row, "post_id")
+        ref = f"帖子 #{post_id}" if post_id else f"content_id={row['content_id']}"
+        summary = _row_get(row, "post_summary") or _row_get(row, "post_topic_title")
+        if summary:
+            ref += f" · {_clip(summary, 40)}"
+        lines.append(_hh_esc(ref))
+        lines.append(f"内容：{_hh_esc(_clip(row['text'], 200))}")
+        rid = int(row["id"])
+        keyboard.append([
+            {"text": f"{mark} AI回复", "callback_data": f"cmt:ai:{rid}"},
+            {"text": f"{mark} 忽略", "callback_data": f"cmt:ignore:{rid}"},
+            {"text": f"{mark} 评论", "callback_data": f"cmt:reply:{rid}"},
+        ])
+    return "\n".join(lines), {"inline_keyboard": keyboard}
+
+
+def send_comment_notifications(
+    conn: sqlite3.Connection,
+    config: Config,
+    comment_row_ids: List[int],
+    *,
+    client: Optional[Any] = None,
+    now: Any = None,
+) -> Dict[str, Any]:
+    """发送新评论汇总消息（HTML + 每评论按钮）；未配置 TG 时安全跳过。"""
+    ids = [int(x) for x in (comment_row_ids or [])]
+    if not ids:
+        return {"status": "skipped", "reason": "no_comments", "count": 0}
+    if client is None and not _tg_configured(config):
+        return {"status": "skipped", "reason": "telegram_not_configured", "count": len(ids)}
+    text, markup = build_comment_notification(conn, ids)
+    if not text:
+        return {"status": "skipped", "reason": "no_rows", "count": 0}
+    if client is None:
+        from .notify_tg import TelegramClient
+        client = TelegramClient.from_config(config)
+    try:
+        try:
+            res = client.send_message(text, reply_markup=markup, parse_mode="HTML")
+        except TypeError:
+            res = client.send_message(text, reply_markup=markup)
+    except Exception as e:  # noqa: BLE001
+        return {"status": "error", "error": f"{type(e).__name__}: {e}", "count": len(ids)}
+    message_id = res.get("message_id") if isinstance(res, Mapping) else None
+    return {"status": "ok", "count": len(ids), "message_id": message_id}
+
+
+# ---------------------------------------------------------------------------
+# 4. 人工确认式 AI 回复（/ai -> /accept / /cancel）
+# ---------------------------------------------------------------------------
+
+MAX_APPROVED_REPLY_LEN = 500
+
+
+def _load_comment_for_ai(conn: sqlite3.Connection, comment_ref: Any) -> Any:
+    if conn.row_factory is None:
+        conn.row_factory = sqlite3.Row
+    if isinstance(comment_ref, int) and not isinstance(comment_ref, bool):
+        return conn.execute("SELECT * FROM comments WHERE id = ?", (comment_ref,)).fetchone()
+    s = str(comment_ref or "").strip()
+    if not s:
+        return None
+    row = conn.execute("SELECT * FROM comments WHERE comment_id = ?", (s,)).fetchone()
+    if row is None and s.isdigit():
+        row = conn.execute("SELECT * FROM comments WHERE id = ?", (int(s),)).fetchone()
+    return row
+
+
+def suggest_comment_reply(
+    conn: sqlite3.Connection,
+    config: Config,
+    llm: Any,
+    comment_ref: Any,
+) -> Dict[str, Any]:
+    """让 AI 结合帖子上下文与读者评论生成「分析 + 回复建议」（不发送，仅供人工确认）。"""
+    if conn.row_factory is None:
+        conn.row_factory = sqlite3.Row
+    row = _load_comment_for_ai(conn, comment_ref)
+    if row is None:
+        return {"ok": False, "error": f"未找到评论：{comment_ref}"}
+    if str(row["action"] or "") == "replied" and str(row["reply_status"] or "") == "sent":
+        return {"ok": False, "error": "该评论已回复过，如确需再回复请用 /reply <comment_id> <文本>"}
+    if llm is None:
+        return {"ok": False, "error": "未启用 LLM，无法生成 AI 回复"}
+
+    content_id = str(row["content_id"] or "")
+    post_row = None
+    try:
+        post_row = conn.execute(
+            "SELECT * FROM posts WHERE content_id = ? ORDER BY id DESC LIMIT 1",
+            (content_id,),
+        ).fetchone()
+    except Exception:  # noqa: BLE001
+        post_row = None
+
+    post_parts: List[str] = []
+    if post_row is not None:
+        if post_row["topic_title"]:
+            post_parts.append(f"话题：{post_row['topic_title']}")
+        if post_row["summary"]:
+            post_parts.append(f"摘要：{post_row['summary']}")
+        body = str(post_row["final_text"] or post_row["draft_text"] or "").strip()
+        if body:
+            post_parts.append("正文：\n" + body[:800])
+    post_context = "\n".join(post_parts) or "（未找到关联帖子的上下文）"
+    author = str(row["author_name"] or "匿名")
+    comment_text = str(row["text"] or "")
+    classification = str(row["classification"] or "unclassified")
+
+    try:
+        prompt = prompts_loader.render_prompt(
+            "replies_suggest_user",
+            {
+                "post_context": post_context,
+                "comment_author": author,
+                "comment_text": comment_text[:500],
+                "comment_classification": classification,
+            },
+            config=config,
+        )
+        system = prompts_loader.load_prompt("replies_suggest_system", config)
+        if hasattr(llm, "generate_json"):
+            raw = _call_llm_method(llm.generate_json, prompt, system, "max")
+        else:
+            raw = _llm_text(_call_llm_method(llm.generate_text, prompt, system, "max"))
+    except Exception as e:  # noqa: BLE001
+        return {"ok": False, "error": f"{type(e).__name__}: {e}"}
+
+    data: Any = raw if isinstance(raw, Mapping) else _extract_json_loose(_strip_fences(raw))
+    if not isinstance(data, Mapping):
+        return {"ok": False, "error": "AI 返回格式异常（不是 JSON 对象）"}
+    analysis = str(data.get("analysis") or data.get("reason") or "").strip()
+    reply_raw = data.get("reply")
+    if reply_raw is None:
+        reply_raw = data.get("reply_text")
+    reply = _strip_fences(str(reply_raw or "")).strip().strip('"').strip()
+    if not reply:
+        return {"ok": False, "error": "AI 返回格式异常（缺少 reply）"}
+    reply = reply[:MAX_APPROVED_REPLY_LEN].strip()
+
+    return {
+        "ok": True,
+        "comment_row_id": int(row["id"]),
+        "comment_id": str(row["comment_id"]),
+        "content_id": content_id,
+        "author": author,
+        "analysis": analysis,
+        "reply": reply,
+        "previous_action": str(row["action"] or ""),
+    }
+
+
+def send_approved_reply(
+    conn: sqlite3.Connection,
+    config: Config,
+    comment_row_id: Any,
+    reply_text: Optional[str] = None,
+    *,
+    runner: Optional[Callable[..., Any]] = None,
+    now: Any = None,
+    timeout: float = DEFAULT_REPLY_TIMEOUT_SEC,
+) -> Dict[str, Any]:
+    """发送用户已确认的评论回复（绕开自动回复开关；真实发送前确保 Agent Chrome 可用）。"""
+    if conn.row_factory is None:
+        conn.row_factory = sqlite3.Row
+    try:
+        row_id = int(comment_row_id)
+    except (TypeError, ValueError):
+        return {"ok": False, "error": "评论记录 ID 无效"}
+    row = conn.execute("SELECT * FROM comments WHERE id = ?", (row_id,)).fetchone()
+    if row is None:
+        return {"ok": False, "error": "未找到评论"}
+    comment_id = str(row["comment_id"] or "")
+    content_id = str(row["content_id"] or "")
+    author = str(row["author_name"] or "匿名")
+    text = str(reply_text if reply_text is not None else (row["reply_text"] or "")).strip()
+    if not text:
+        return {"ok": False, "error": "回复内容为空"}
+    if str(row["action"] or "") == "replied" and str(row["reply_status"] or "") == "sent":
+        return {"ok": False, "error": "该评论已回复过（避免重复发送）"}
+    if not comment_id or not content_id:
+        return {"ok": False, "error": "缺少 content_id / comment_id"}
+
+    now_s = to_iso(_now_dt(now, getattr(config, "tz", None)), getattr(config, "tz", None))
+    chrome_used = False
+    if runner is None:
+        try:
+            chrome_ok, chrome_err = capture_mod.ensure_chrome(config)
+        except Exception as e:  # noqa: BLE001
+            chrome_ok, chrome_err = False, f"{type(e).__name__}: {e}"
+        if not chrome_ok:
+            return {"ok": False, "error": f"Agent Chrome 未就绪：{chrome_err or 'CDP 不可达'}"}
+        chrome_used = True
+    try:
+        cmd = [
+            sys.executable, "-m", "orbit", "comment", content_id,
+            "--text", text,
+            "--reply-to", comment_id,
+            "--yes",
+        ]
+        res = publisher_mod.run_orbit_command(runner, cmd, config, timeout=timeout)
+        if _reply_ok(res):
+            _update_comment(
+                conn, row_id,
+                action="replied", reply_text=text, reply_status="sent",
+                planned_reply_at=None, updated_at=now_s,
+            )
+            return {"ok": True, "comment_id": comment_id, "author": author, "reply": text}
+        err = res.get("error") or _clip(res.get("output"), 300) or f"退出码 {res.get('returncode')}"
+        _update_comment(conn, row_id, reply_text=text, reply_status="failed", updated_at=now_s)
+        return {"ok": False, "error": str(err)}
+    finally:
+        if chrome_used:
+            try:
+                capture_mod.stop_chrome(config)
+            except Exception:  # noqa: BLE001
+                pass
+
+
 __all__ = [
     "STEP_CLASSIFY",
     "STEP_SEND_REPLIES",
@@ -776,4 +1042,8 @@ __all__ = [
     "normalize_classification",
     "classify_and_queue_comments",
     "execute_due_replies",
+    "build_comment_notification",
+    "send_comment_notifications",
+    "suggest_comment_reply",
+    "send_approved_reply",
 ]
