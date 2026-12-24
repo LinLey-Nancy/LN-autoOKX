@@ -23,6 +23,7 @@ logs/
 # 环境与编辑器
 .env
 .env.*
+!.env.example
 .venv/
 venv/
 .vscode/
