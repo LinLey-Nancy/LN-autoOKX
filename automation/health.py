@@ -1,0 +1,341 @@
+# -*- coding: utf-8 -*-
+"""只读健康检查（结果写入 system_health / step_runs）。
+
+检查项：
+1. 代理 / 匿名只读 API 连通性（orbit.api.topic_list(size=1)）
+2. Agent Chrome CDP（GET <cdp_url>/json/version，短超时，不抛异常）
+3. 登录态（只读子进程调用 python -m orbit whoami，解析输出）
+4. 最近已发帖是否有 review_state=3 或 topic_alive=0
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import sqlite3
+import subprocess
+import sys
+import urllib.request
+from typing import Any, Callable, Dict, List, Optional
+
+from orbit import api
+
+from . import db as dbmod
+from .config import Config, now_iso
+
+
+def _clip(text: Any, n: int = 300) -> str:
+    s = str(text or "").replace("\r", " ").replace("\n", " ")
+    s = re.sub(r"\s+", " ", s)
+    return s if len(s) <= n else s[: n - 1] + "…"
+
+
+# ---------------------------------------------------------------------------
+# 1) 代理 / API
+# ---------------------------------------------------------------------------
+
+def check_proxy(api_client: Any = None, *, proxy_label: str = "") -> Dict[str, Any]:
+    client = api_client or api
+    try:
+        data = client.topic_list(size=1)
+        rows = (data or {}).get("contentTopicList") or []
+        title = rows[0].get("title") if rows and isinstance(rows[0], dict) else ""
+        suffix = f"（代理 {proxy_label}）" if proxy_label else ""
+        return {
+            "name": "proxy_api",
+            "status": "ok",
+            "detail": f"话题榜返回 {len(rows)} 条{suffix}" + (f"，例：{_clip(title, 40)}" if title else ""),
+            "raw": {"topics": len(rows), "first_title": title},
+        }
+    except Exception as e:  # noqa: BLE001
+        return {
+            "name": "proxy_api",
+            "status": "error",
+            "detail": f"代理/API 不可达：{_clip(e, 200)}",
+            "raw": {"error": str(e)},
+        }
+
+
+# ---------------------------------------------------------------------------
+# 2) Agent Chrome CDP
+# ---------------------------------------------------------------------------
+
+def check_chrome(config: Config, *, timeout: float = 2.0) -> Dict[str, Any]:
+    url = str(config.cdp_url or "").rstrip("/") + "/json/version"
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        req = urllib.request.Request(url, headers={"accept": "application/json"}, method="GET")
+        with opener.open(req, timeout=timeout) as resp:
+            body = resp.read().decode("utf-8", "replace")
+        data = json.loads(body) if body.strip() else {}
+        browser = data.get("Browser") or data.get("browser") or ""
+        return {
+            "name": "chrome_cdp",
+            "status": "ok",
+            "detail": f"CDP 可用：{browser or url}",
+            "raw": data if isinstance(data, dict) else {"raw": body[:200]},
+        }
+    except Exception as e:  # noqa: BLE001
+        return {
+            "name": "chrome_cdp",
+            "status": "warn",
+            "detail": f"CDP 不可达（{url}）：{type(e).__name__}: {_clip(e, 160)}",
+            "raw": {"url": url, "error": str(e)},
+        }
+
+
+# ---------------------------------------------------------------------------
+# 3) orbit whoami 登录态
+# ---------------------------------------------------------------------------
+
+def parse_whoami_output(output: str, returncode: int = 0) -> Dict[str, Any]:
+    """解析 python -m orbit whoami 的文本输出。"""
+    text = output or ""
+    lower = text.lower()
+    token_invalid = bool(
+        re.search(r"(?<!\d)805(?!\d)", text)
+        or "token verification failed" in lower
+        or "userlogout=1" in lower
+    )
+    if "未登录 OKX" in text or re.search(r"^\s*未登录", text, re.M):
+        logged_in = False
+    elif "已登录" in text or "uid=" in text or "== modify-info" in text:
+        logged_in = True
+    else:
+        logged_in = False
+
+    block_reason: Optional[str] = None
+    m = re.search(r"被门禁拦截\s*❌?\s*([A-Za-z0-9_\-]+)?", text)
+    if m:
+        block_reason = m.group(1) or "UNKNOWN"
+
+    can_post: Optional[bool]
+    if "可发帖" in text or "可通过 OrbitGuard 门禁" in text:
+        can_post = True
+    elif "被门禁拦截" in text:
+        can_post = False
+    else:
+        can_post = None
+
+    uid = None
+    m_uid = re.search(r"uid=(\d+)", text)
+    if m_uid:
+        uid = m_uid.group(1)
+    author_id = None
+    m_author = re.search(r"authorId=(\d+)", text)
+    if m_author:
+        author_id = m_author.group(1)
+
+    return {
+        "returncode": returncode,
+        "logged_in": logged_in,
+        "token_invalid_805": token_invalid,
+        "can_post": can_post,
+        "block_reason": block_reason,
+        "uid": uid,
+        "author_id": author_id,
+    }
+
+
+def _run_whoami(config: Config, timeout: float = 60.0) -> Dict[str, Any]:
+    """只读调用 python -m orbit whoami 子进程。不修改 orbit/。"""
+    cmd = [sys.executable, "-m", "orbit", "whoami"]
+    env = os.environ.copy()
+    env["PYTHONIOENCODING"] = "utf-8"
+    try:
+        proc = subprocess.run(
+            cmd,
+            cwd=str(config.root_dir),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout,
+            env=env,
+        )
+        output = (proc.stdout or "") + ("\n" + proc.stderr if proc.stderr else "")
+        return {"returncode": proc.returncode, "output": output, "error": None}
+    except subprocess.TimeoutExpired:
+        return {"returncode": None, "output": "", "error": f"whoami 超时（{timeout}s）"}
+    except Exception as e:  # noqa: BLE001
+        return {"returncode": None, "output": "", "error": f"whoami 执行失败：{e}"}
+
+
+def check_login(
+    config: Config,
+    *,
+    runner: Optional[Callable[[Config], Dict[str, Any]]] = None,
+    timeout: float = 60.0,
+) -> Dict[str, Any]:
+    run = runner or (lambda cfg: _run_whoami(cfg, timeout=timeout))
+    try:
+        res = run(config) or {}
+    except Exception as e:  # noqa: BLE001
+        res = {"returncode": None, "output": "", "error": f"whoami 执行异常：{e}"}
+
+    output = res.get("output") or ""
+    returncode = res.get("returncode")
+    error = res.get("error")
+    parsed = parse_whoami_output(output, returncode=returncode if isinstance(returncode, int) else -1)
+
+    raw = dict(parsed)
+    raw["output_tail"] = output[-1500:]
+
+    if error and not output:
+        return {
+            "name": "orbit_login",
+            "status": "error",
+            "detail": _clip(error, 200),
+            "raw": raw,
+        }
+
+    if not parsed["logged_in"]:
+        extra = "（805 Token verification failed）" if parsed["token_invalid_805"] else ""
+        return {
+            "name": "orbit_login",
+            "status": "error",
+            "detail": f"未登录 OKX{extra}" + (f"；{_clip(error, 120)}" if error else ""),
+            "raw": raw,
+        }
+    if parsed["token_invalid_805"]:
+        return {
+            "name": "orbit_login",
+            "status": "error",
+            "detail": "登录态 805 Token verification failed 失效",
+            "raw": raw,
+        }
+    if parsed["can_post"] is True:
+        who = ""
+        if parsed.get("author_id") or parsed.get("uid"):
+            who = f"（uid={parsed.get('uid') or '-'}，authorId={parsed.get('author_id') or '-'}）"
+        return {
+            "name": "orbit_login",
+            "status": "ok",
+            "detail": f"已登录，可发帖（canPost=True）{who}",
+            "raw": raw,
+        }
+    if parsed["can_post"] is False:
+        reason = parsed.get("block_reason") or "UNKNOWN"
+        return {
+            "name": "orbit_login",
+            "status": "warn",
+            "detail": f"已登录但被 OrbitGuard 门禁拦截：{reason}",
+            "raw": raw,
+        }
+    return {
+        "name": "orbit_login",
+        "status": "warn",
+        "detail": "已登录，但未解析到可发帖结论（whoami 可能查询失败）",
+        "raw": raw,
+    }
+
+
+# ---------------------------------------------------------------------------
+# 4) 最近已发帖状态
+# ---------------------------------------------------------------------------
+
+def check_recent_posts(conn: sqlite3.Connection, *, limit: int = 20) -> Dict[str, Any]:
+    rows = conn.execute(
+        "SELECT id, content_id, post_date, actual_at, review_state, topic_alive, summary "
+        "FROM posts WHERE status = 'published' AND content_id IS NOT NULL "
+        "AND TRIM(content_id) != '' "
+        "ORDER BY COALESCE(actual_at, post_date, created_at) DESC, id DESC LIMIT ?",
+        (int(limit),),
+    ).fetchall()
+    bad_review = [r for r in rows if r["review_state"] == 3]
+    bad_topic = [r for r in rows if r["topic_alive"] == 0]
+
+    parts: List[str] = []
+    if bad_review:
+        parts.append("reviewState=3: " + ",".join(str(r["content_id"]) for r in bad_review))
+    if bad_topic:
+        parts.append("topic_alive=0: " + ",".join(str(r["content_id"]) for r in bad_topic))
+    status = "warn" if (bad_review or bad_topic) else "ok"
+    detail = f"最近 {len(rows)} 篇：reviewState=3 {len(bad_review)} 篇，topic_alive=0 {len(bad_topic)} 篇"
+    if parts:
+        detail += "（" + "；".join(parts) + "）"
+    return {
+        "name": "recent_posts",
+        "status": status,
+        "detail": detail,
+        "raw": {
+            "checked": len(rows),
+            "review_state_3": [str(r["content_id"]) for r in bad_review],
+            "topic_alive_0": [str(r["content_id"]) for r in bad_topic],
+        },
+    }
+
+
+# ---------------------------------------------------------------------------
+# 入口
+# ---------------------------------------------------------------------------
+
+def run_health(
+    conn: sqlite3.Connection,
+    config: Config,
+    *,
+    skip_chrome: bool = False,
+    api_client: Any = None,
+    whoami_runner: Optional[Callable[[Config], Dict[str, Any]]] = None,
+    timeout_chrome: float = 2.0,
+) -> Dict[str, Any]:
+    """依次运行健康检查，写入 system_health 与 step_runs，返回汇总。"""
+    started_at = now_iso(config.tz)
+    checks: List[Dict[str, Any]] = []
+
+    def _record(check: Dict[str, Any]) -> None:
+        checks.append(check)
+        status = check.get("status")
+        if status in ("ok", "warn", "error"):
+            dbmod.record_health(
+                conn,
+                check["name"],
+                status,
+                check.get("detail", ""),
+                raw=check.get("raw"),
+                checked_at=now_iso(config.tz),
+            )
+
+    _record(check_proxy(api_client, proxy_label=config.okx_proxy or "direct"))
+
+    if skip_chrome:
+        checks.append({"name": "chrome_cdp", "status": "skipped", "detail": "已跳过（--skip-chrome）"})
+    else:
+        _record(check_chrome(config, timeout=timeout_chrome))
+
+    _record(check_login(config, runner=whoami_runner))
+
+    try:
+        _record(check_recent_posts(conn))
+    except Exception as e:  # noqa: BLE001
+        _record({
+            "name": "recent_posts",
+            "status": "error",
+            "detail": f"检查失败：{_clip(e, 200)}",
+            "raw": {"error": str(e)},
+        })
+
+    statuses = [c.get("status") for c in checks]
+    if "error" in statuses:
+        overall = "error"
+    elif "warn" in statuses:
+        overall = "warn"
+    else:
+        overall = "ok"
+
+    summary = "；".join(
+        f"{c['name']}:{c.get('status')}" for c in checks
+    )
+    errors = [f"{c['name']}: {c.get('detail')}" for c in checks if c.get("status") == "error"]
+    finished_at = now_iso(config.tz)
+    dbmod.record_step_run(
+        conn,
+        "health",
+        started_at=started_at,
+        finished_at=finished_at,
+        status=overall,
+        summary=summary,
+        error_text="; ".join(errors) if errors else None,
+    )
+    return {"status": overall, "checks": checks, "summary": summary}
