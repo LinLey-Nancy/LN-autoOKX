@@ -19,6 +19,7 @@
 
 from __future__ import annotations
 
+import difflib as _difflib
 import html as _html
 import inspect
 import json
@@ -31,7 +32,7 @@ import subprocess
 import sys
 import time
 from datetime import datetime, timedelta
-from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from . import capture as capture_mod
 from . import db as dbmod
@@ -1063,12 +1064,230 @@ def send_approved_reply(
                 pass
 
 
+# ---------------------------------------------------------------------------
+# 评论区反哺选题：从真实有效评论中提取脱敏讨论种子
+# ---------------------------------------------------------------------------
+
+COMMENT_SEED_DEFAULT_DAYS = 7
+COMMENT_SEED_DEFAULT_LIMIT = 5
+_COMMENT_SEED_QUESTION_RE = re.compile(
+    r"[?？]|吗|呢|怎么|为什么|为何|如何|能不能|是不是|会不会|请问|觉得|怎么看|哪个|多少|要不要|有没有|是否"
+)
+_COMMENT_SEED_CORRECTION_RE = re.compile(
+    r"写错|打错|算错|搞错|说错|看错|有误|数据错|数字错|不对|错了|纠正|更正|应该是|实际是|事实是|说反了|漏了"
+)
+_COMMENT_SEED_NUMBER_RE = re.compile(r"\d+(?:[.,]\d+)?\s*(?:%|％|美元|亿|万|倍|个|张|枚|刀)?")
+_COMMENT_SEED_LIKE_KEYS = ("likeNum", "likeCount", "likes", "like_count", "praiseNum")
+
+
+def sanitize_comment_seed_text(text: Any, limit: int = 120) -> str:
+    """脱敏评论文本：去除 @、链接、邮箱、联系方式、钱包地址、长数字 ID/手机号，并截断。"""
+    s = str(text or "").replace("\r", " ").replace("\n", " ")
+    s = re.sub(r"https?://\S+|www\.\S+|t\.me/\S+", "[链接已省略]", s, flags=re.I)
+    s = re.sub(r"[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}", "[邮箱已打码]", s)
+    s = re.sub(r"[@＠][A-Za-z0-9_\u4e00-\u9fff.\-]{1,30}", "[@已打码]", s)
+    s = re.sub(r"0x[a-fA-F0-9]{16,}", "[地址已打码]", s)
+    s = re.sub(r"(?<!\d)1[3-9]\d{9}(?!\d)", "[手机号已打码]", s)
+    s = re.sub(
+        r"(?<![A-Za-z])(?:vx|wx|wechat|qq|telegram|tg)(?![A-Za-z])\s*(?:号|群)?\s*[:：]?\s*[A-Za-z0-9_\-]{3,}",
+        "[联系方式已省略]", s, flags=re.I,
+    )
+    s = re.sub(
+        r"(微信号?|威信|v信|加我|私信我|私聊我|手机号|电话|企鹅号?|扣扣)\s*[:：]?\s*[A-Za-z0-9_\-]{3,}",
+        "[联系方式已省略]", s,
+    )
+    s = re.sub(r"(?<!\d)\d{8,}(?!\d)", "[数字ID已打码]", s)
+    s = re.sub(r"\s+", " ", s).strip()
+    if len(s) <= limit:
+        return s
+    return s[: max(0, limit - 1)] + "…"
+
+
+def _seed_like_count(raw_json: Any) -> int:
+    if not raw_json:
+        return 0
+    try:
+        data = json.loads(raw_json) if isinstance(raw_json, str) else raw_json
+    except (ValueError, TypeError):
+        return 0
+    if not isinstance(data, dict):
+        return 0
+    for key in _COMMENT_SEED_LIKE_KEYS:
+        val = data.get(key)
+        if val is None:
+            continue
+        try:
+            return max(0, int(float(val)))
+        except (TypeError, ValueError):
+            continue
+    return 0
+
+
+def extract_comment_topic_seeds(
+    conn: sqlite3.Connection,
+    days: int = COMMENT_SEED_DEFAULT_DAYS,
+    limit: int = COMMENT_SEED_DEFAULT_LIMIT,
+    *,
+    now: Any = None,
+    tz_name: Optional[str] = None,
+) -> List[Dict[str, Any]]:
+    """从近 days 天真实有效评论中提取可作选题的讨论种子（脱敏、去重、不泄露账号）。
+
+    严格只取 classification IN ('normal', 'correction')；spam/abuse/risk/unclassified 一律排除；
+    即使分类为 normal/correction，也会再过一遍规则预筛剔除垃圾/辱骂/风险内容。
+    """
+    try:
+        days_int = max(1, int(days))
+    except (TypeError, ValueError):
+        days_int = COMMENT_SEED_DEFAULT_DAYS
+    try:
+        limit_int = max(1, int(limit))
+    except (TypeError, ValueError):
+        limit_int = COMMENT_SEED_DEFAULT_LIMIT
+    now_dt = parse_datetime(now, tz_name) if now is not None else None
+    if now_dt is None:
+        now_dt = datetime.now(get_tz(tz_name))
+    cutoff = now_dt - timedelta(days=days_int)
+    try:
+        rows = conn.execute(
+            "SELECT c.id AS id, c.text AS text, c.classification AS classification, "
+            "c.comment_time AS comment_time, c.created_at AS created_at, c.raw_json AS raw_json, "
+            "p.id AS post_id, p.summary AS post_summary, p.topic_title AS post_topic_title, "
+            "p.post_date AS post_date "
+            "FROM comments c LEFT JOIN posts p ON p.content_id = c.content_id "
+            "WHERE c.classification IN ('normal', 'correction') "
+            "ORDER BY COALESCE(c.comment_time, c.created_at) DESC, c.id DESC LIMIT 500"
+        ).fetchall()
+    except Exception:  # noqa: BLE001
+        return []
+
+    candidates: List[Dict[str, Any]] = []
+    seen_norm: List[str] = []
+    per_post: Dict[str, int] = {}
+    for row in rows:
+        text_raw = str(row["text"] or "").strip()
+        if not text_raw:
+            continue
+        # 二次规则兜底：垃圾/辱骂/风险（哪怕分类误标为 normal）绝不进入选题
+        if rule_classify(text_raw) in ("spam", "abuse", "risk"):
+            continue
+        ref = row["comment_time"] or row["created_at"]
+        ref_dt = parse_datetime(ref, tz_name) if ref else None
+        if ref_dt is not None:
+            try:
+                if ref_dt < cutoff:
+                    continue
+                if ref_dt > now_dt + timedelta(days=1):
+                    continue
+            except Exception:  # noqa: BLE001
+                pass
+        elif row["created_at"]:
+            ref_dt = parse_datetime(row["created_at"], tz_name)
+            if ref_dt is not None and ref_dt < cutoff:
+                continue
+        elif not row["created_at"]:
+            # 没有可判断时间的历史评论不强纳
+            continue
+        sanitized = sanitize_comment_seed_text(text_raw, limit=120)
+        norm = re.sub(r"[\s\W_]+", "", sanitized.lower())
+        if len(norm) < 6:
+            continue
+        # 去重：完全相同或高度相似（≥0.82）只保留先出现（时间最新）的一条
+        dup = False
+        for prev in seen_norm:
+            if norm == prev:
+                dup = True
+                break
+            if len(norm) >= 8 and len(prev) >= 8:
+                if _difflib.SequenceMatcher(None, norm, prev).ratio() >= 0.82:
+                    dup = True
+                    break
+        if dup:
+            continue
+        classification = str(row["classification"] or "normal")
+        signals: List[str] = []
+        score = 0.0
+        if _COMMENT_SEED_QUESTION_RE.search(text_raw):
+            signals.append("提问")
+            score += 3.0
+        if classification == "correction" or _COMMENT_SEED_CORRECTION_RE.search(text_raw):
+            signals.append("纠错")
+            score += 4.0
+        num_hits = _COMMENT_SEED_NUMBER_RE.findall(text_raw)
+        if num_hits:
+            signals.append("含具体数据")
+            score += 2.0
+        likes = _seed_like_count(row["raw_json"])
+        if likes > 0:
+            signals.append(f"点赞{likes}")
+            score += min(float(likes), 5.0)
+        length = len(sanitized)
+        if 12 <= length <= 200:
+            signals.append("有信息量")
+            score += 2.0
+        elif length < 8:
+            score -= 2.0
+        if row["post_id"] is not None:
+            score += 0.5
+        if score < 2.0:
+            continue
+        post_key = str(row["post_id"]) if row["post_id"] is not None else f"c:{row['id']}"
+        if per_post.get(post_key, 0) >= 2:
+            continue
+        per_post[post_key] = per_post.get(post_key, 0) + 1
+        seen_norm.append(norm)
+        prefix = "读者纠错" if "纠错" in signals else ("读者提问" if "提问" in signals else "读者讨论")
+        post_summary = sanitize_comment_seed_text(row["post_summary"] or "", limit=60)
+        time_iso = to_iso(ref_dt, tz_name) if ref_dt is not None else str(ref or "")
+        candidates.append({
+            "seed_id": int(row["id"]),
+            "discussion_focus": f"{prefix}：{sanitize_comment_seed_text(text_raw, limit=80)}",
+            "comment_excerpt": sanitized,
+            "post_id": int(row["post_id"]) if row["post_id"] is not None else None,
+            "post_summary": post_summary,
+            "post_topic_title": sanitize_comment_seed_text(row["post_topic_title"] or "", limit=40),
+            "comment_time": time_iso,
+            "classification": classification,
+            "signals": signals,
+            "score": round(score, 2),
+        })
+    candidates.sort(
+        key=lambda x: (float(x.get("score") or 0), str(x.get("comment_time") or "")),
+        reverse=True,
+    )
+    return candidates[:limit_int]
+
+
+def format_comment_seeds_for_prompt(seeds: Optional[Sequence[Mapping[str, Any]]]) -> str:
+    """把评论种子格式化成 plan prompt 片段（为空返回明确的「无」提示）。"""
+    items = [s for s in (seeds or []) if isinstance(s, Mapping)]
+    if not items:
+        return "无（本期没有可用的读者讨论种子；不要编造读者提问、评论或账号）"
+    lines = [
+        "以下是近 7 天真实读者评论中筛出的讨论种子（已脱敏，不含账号 ID / 联系方式 / @；"
+        "每天最多酌情吸纳 0–1 条作选题，不要求全用）："
+    ]
+    for i, s in enumerate(items, start=1):
+        when = str(s.get("comment_time") or "")[:16]
+        post_ref = f"帖子#{s.get('post_id')}" if s.get("post_id") is not None else "无关联帖"
+        post_summary = str(s.get("post_summary") or "").strip()
+        signals = ",".join(str(x) for x in (s.get("signals") or []))
+        lines.append(
+            f"{i}. [{s.get('classification') or 'normal'}｜{when}｜{post_ref}"
+            + (f"｜原帖摘要：{post_summary[:40]}" if post_summary else "")
+            + f"｜信号：{signals}] {str(s.get('discussion_focus') or s.get('comment_excerpt') or '')[:100]}"
+        )
+    return "\n".join(lines)
+
+
 __all__ = [
     "STEP_CLASSIFY",
     "STEP_SEND_REPLIES",
     "CLASSIFICATIONS",
     "REPLY_DELAY_MIN_MIN",
     "REPLY_DELAY_MAX_MIN",
+    "COMMENT_SEED_DEFAULT_DAYS",
+    "COMMENT_SEED_DEFAULT_LIMIT",
     "rule_classify",
     "rule_prefilter",
     "normalize_classification",
@@ -1078,4 +1297,7 @@ __all__ = [
     "send_comment_notifications",
     "suggest_comment_reply",
     "send_approved_reply",
+    "sanitize_comment_seed_text",
+    "extract_comment_topic_seeds",
+    "format_comment_seeds_for_prompt",
 ]

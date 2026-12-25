@@ -19,11 +19,12 @@ from . import media as media_mod
 from . import metrics as metrics_mod
 from . import notify_tg as notify_tg_mod
 from . import pipeline as pipeline_mod
+from . import predictions as predictions_mod
 from . import publisher as publisher_mod
 from . import replies as replies_mod
 from . import scheduler as scheduler_mod
 from . import tg_bot as tg_bot_mod
-from .config import Config, load_config, now_iso, sync_orbit_env
+from .config import Config, load_config, now_iso, setup_file_logging, sync_orbit_env
 
 
 def _print_kv(title: str, stats: Any) -> None:
@@ -248,6 +249,10 @@ def cmd_tg_flush(cfg: Config) -> int:
 
 def cmd_tg_bot(cfg: Config, once: bool = False) -> int:
     cfg.ensure_dirs()
+    try:
+        setup_file_logging(cfg, "automation")
+    except Exception:  # noqa: BLE001
+        pass
     if not once:
         return tg_bot_mod.run_forever(cfg)
     from .llm import LLMClient
@@ -344,7 +349,10 @@ def cmd_capture(cfg: Config, post_id: int, keep_chrome: bool = False) -> int:
     cfg.ensure_dirs()
     conn = dbmod.init_db(cfg.db_path)
     try:
-        res = capture_mod.capture_for_post(conn, cfg, post_id, keep_chrome=keep_chrome)
+        res = capture_mod.capture_for_post(
+            conn, cfg, post_id, keep_chrome=keep_chrome,
+            market_fetcher=capture_mod.default_market_fetcher,
+        )
     finally:
         conn.close()
     print(
@@ -527,6 +535,16 @@ def cmd_digest(cfg: Config, days: int = 7, notify: bool = False, no_llm: bool = 
     return _exit_code_for(res)
 
 
+def cmd_cards(cfg: Config, remote: bool = False, as_json: bool = False) -> int:
+    """只读列出本地（可选匿名只读远端）预测卡候选。"""
+    listing = predictions_mod.list_available_cards(cfg, include_remote=remote)
+    if as_json:
+        print(json.dumps(listing, ensure_ascii=False, indent=2, default=str))
+        return 0
+    print(predictions_mod.format_cards_text(listing))
+    return 0
+
+
 def cmd_tick(cfg: Config, dry_run: bool = False) -> int:
     cfg.ensure_dirs()
     conn = dbmod.init_db(cfg.db_path)
@@ -640,6 +658,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_digest.add_argument("--notify", action="store_true", help="写入 alerts 推送到 Telegram")
     p_digest.add_argument("--no-llm", action="store_true", help="不调用 LLM，仅生成纯统计摘要")
 
+    on_action = sub.add_parser("cards", help="只读查看预测卡候选（本地 drafts/plugin_prediction_*.json）")
+    on_action.add_argument("--remote", action="store_true", help="尝试匿名只读远端发现活跃活动（不可用则安全跳过）")
+    on_action.add_argument("--json", action="store_true", help="输出 JSON")
+
     p_tick = sub.add_parser("tick", help="执行一次调度心跳（供 Windows 计划任务 / cron 唤起）")
     p_tick.add_argument("--dry-run", action="store_true", help="只检查到期任务，不执行")
 
@@ -700,6 +722,8 @@ def main(argv: Optional[List[str]] = None) -> int:
             return cmd_send_replies(cfg, dry_run=args.dry_run, limit=args.limit)
         if args.command == "digest":
             return cmd_digest(cfg, days=args.days, notify=args.notify, no_llm=args.no_llm)
+        if args.command == "cards":
+            return cmd_cards(cfg, remote=bool(getattr(args, "remote", False)), as_json=bool(getattr(args, "json", False)))
         if args.command == "tick":
             return cmd_tick(cfg, dry_run=args.dry_run)
         if args.command == "run-loop":

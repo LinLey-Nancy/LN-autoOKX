@@ -78,11 +78,22 @@ def check_chrome(config: Config, *, timeout: float = 2.0) -> Dict[str, Any]:
             "raw": data if isinstance(data, dict) else {"raw": body[:200]},
         }
     except Exception as e:  # noqa: BLE001
+        # Chrome 在无任务时段按需自动关闭（截图/发布前会由 ensure_chrome 拉起），
+        # CDP 不可达通常不是故障；降为 info 并写明原因，避免全天持续 warn 刷屏。
         return {
             "name": "chrome_cdp",
-            "status": "warn",
-            "detail": f"CDP 不可达（{url}）：{type(e).__name__}: {_clip(e, 160)}",
-            "raw": {"url": url, "error": str(e)},
+            "status": "info",
+            "detail": (
+                "Agent Chrome 未在运行（按需启动：自动截图/发布前会自动拉起，属正常状态）"
+                f"；探测：{type(e).__name__}: {_clip(e, 120)}"
+            ),
+            "raw": {
+                "url": url,
+                "error": str(e),
+                "on_demand": True,
+                "running": False,
+                "detail_hint": "Chrome 无任务时会自动关闭，截图/发布前 ensure_chrome 会重新启动",
+            },
         }
 
 
@@ -202,11 +213,12 @@ def check_login(
 
     if not parsed["logged_in"]:
         if parsed.get("chrome_unavailable"):
-            # Chrome 没开导致 whoami 走不通，不代表登录失效：降级为 warn，避免误报
+            # Chrome 没开导致 whoami 走不通，不代表登录失效，也不是故障：
+            # 按需启动的 Chrome 无任务时会自动关闭，降级为 info 避免全天持续 warn。
             return {
                 "name": "orbit_login",
-                "status": "warn",
-                "detail": "Agent Chrome 未启动，无法检查登录态",
+                "status": "info",
+                "detail": "Agent Chrome 未启动，无法检查登录态（按需启动，属正常）",
                 "raw": raw,
             }
         extra = "（805 Token verification failed）" if parsed["token_invalid_805"] else ""
@@ -425,6 +437,17 @@ def run_health(
                 raw=check.get("raw"),
                 checked_at=now_iso(config.tz),
             )
+        elif status == "info":
+            # system_health 表 status 约束仅允许 ok/warn/error：info 按 ok 落库，
+            # 具体“按需启动”语义保留在 detail / raw.on_demand 里。
+            dbmod.record_health(
+                conn,
+                check["name"],
+                "ok",
+                check.get("detail", ""),
+                raw=check.get("raw"),
+                checked_at=now_iso(config.tz),
+            )
 
     _record(check_proxy(api_client, proxy_label=config.okx_proxy or "direct"))
 
@@ -440,12 +463,12 @@ def run_health(
 
     if chrome_checked and not chrome_ok and whoami_runner is None:
         # Chrome CDP 不可达时 whoami 走 browser-harness 要傻等 30~60s 才报桥错误；
-        # 直接跳过子进程，按“无法检查登录态”记录 warn（有 whoami_runner 注入时除外，方便测试）。
+        # 直接跳过子进程，按“按需未启动、无法检查登录态”记 info（有 whoami_runner 注入时除外，方便测试）。
         _record({
             "name": "orbit_login",
-            "status": "warn",
-            "detail": "Agent Chrome 未启动，无法检查登录态",
-            "raw": {"logged_in": False, "chrome_unavailable": True},
+            "status": "info",
+            "detail": "Agent Chrome 未启动，无法检查登录态（按需启动，属正常）",
+            "raw": {"logged_in": False, "chrome_unavailable": True, "on_demand": True},
         })
     else:
         _record(check_login(config, runner=whoami_runner))

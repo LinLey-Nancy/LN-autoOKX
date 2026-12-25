@@ -306,6 +306,9 @@ def _build_stats_summary(
     by_format: Dict[str, Dict[str, Any]],
     by_images: Dict[str, Dict[str, Any]],
     anti_bot: Dict[str, Any],
+    *,
+    by_post_kind: Optional[Dict[str, Dict[str, Any]]] = None,
+    by_topic_source: Optional[Dict[str, Dict[str, Any]]] = None,
 ) -> str:
     if not samples:
         return f"{date_str} 近 {days} 天暂无已发布帖子，暂无复盘结论。"
@@ -361,6 +364,45 @@ def _build_stats_summary(
             f"配图对比：有图平均浏览 {with_img.get('avg_views')}（{with_img.get('count')} 篇），"
             f"无图平均 {without_img.get('avg_views')}（{without_img.get('count')} 篇）{suffix}。"
         )
+    if by_post_kind:
+        short_st = by_post_kind.get("short") or {}
+        long_st = by_post_kind.get("long") or {}
+        short_n = int(short_st.get("count") or 0)
+        long_n = int(long_st.get("count") or 0)
+        if short_n or long_n:
+            def _avg_label(st: Mapping[str, Any], n: int) -> str:
+                if n <= 0:
+                    return "暂无样本"
+                av = st.get("avg_views")
+                return str(av) if av is not None else "暂无指标"
+
+            suffix = ""
+            if long_n and long_st.get("measured_count", 0) < SMALL_SAMPLE_THRESHOLD:
+                suffix = "（长文样本偏小，仅作观察）"
+            lines.append(
+                f"篇幅对比：短文平均浏览 {_avg_label(short_st, short_n)}（{short_n} 篇），"
+                f"长文平均 {_avg_label(long_st, long_n)}（{long_n} 篇）{suffix}。"
+            )
+    if by_topic_source:
+        reader_st = by_topic_source.get("读者提问") or {}
+        reader_n = int(reader_st.get("count") or 0)
+        others = [
+            st for src, st in by_topic_source.items()
+            if src != "读者提问" and st.get("measured_count", 0) > 0 and st.get("avg_views") is not None
+        ]
+        other_n = sum(int(st.get("count", 0)) for st in others)
+        if reader_n or other_n:
+            other_avg = _round(_mean([st.get("avg_views") for st in others if st.get("avg_views") is not None])) if others else None
+            reader_avg = reader_st.get("avg_views")
+            reader_txt = str(reader_avg) if reader_avg is not None else ("暂无指标" if reader_n else "暂无样本")
+            other_txt = str(other_avg) if other_avg is not None else "暂无指标"
+            suffix = ""
+            if reader_n and reader_st.get("measured_count", 0) < SMALL_SAMPLE_THRESHOLD:
+                suffix = "（读者提问样本小，仅作观察）"
+            lines.append(
+                f"选题来源对比：读者提问平均浏览 {reader_txt}（{reader_n} 篇），"
+                f"其他来源平均 {other_txt}（{other_n} 篇）{suffix}。"
+            )
 
     lines.append(
         f"防机器人：空仓比例 {anti_bot.get('empty_position_count', 0)}/{len(samples)}"
@@ -400,6 +442,8 @@ def _samples_for_prompt(samples: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
         out.append({
             "date": s.get("actual_at"),
             "format_type": s.get("format_type"),
+            "post_kind": s.get("post_kind"),
+            "topic_source": s.get("topic_source"),
             "has_images": s.get("has_images"),
             "topic_title": s.get("topic_title"),
             "topic_alive": s.get("topic_alive"),
@@ -428,6 +472,8 @@ def _build_llm_prompt(
     *,
     by_topic_alive: Optional[Dict[str, Any]] = None,
     by_time_slot: Optional[Dict[str, Any]] = None,
+    by_post_kind: Optional[Dict[str, Any]] = None,
+    by_topic_source: Optional[Dict[str, Any]] = None,
 ) -> str:
     payload = {
         "date": date_str,
@@ -435,6 +481,8 @@ def _build_llm_prompt(
         "window_days": days,
         "overall": overall,
         "by_format_type": by_format,
+        "by_post_kind": by_post_kind or {},
+        "by_topic_source": by_topic_source or {},
         "by_has_images": by_images,
         "by_topic_alive": by_topic_alive or {},
         "by_time_slot": by_time_slot or {},
@@ -486,7 +534,8 @@ def build_digest(
     # 1) 读取近 N 天已发布帖子
     post_rows = conn.execute(
         "SELECT id, post_date, status, actual_at, format_type, topic_id, topic_title, "
-        "ending_type, has_images, topic_alive, content_id, final_text, draft_text, summary, "
+        "ending_type, has_images, topic_alive, topic_source, COALESCE(post_kind, 'short') AS post_kind, "
+        "content_id, final_text, draft_text, summary, "
         "created_at FROM posts WHERE status = 'published'"
     ).fetchall()
 
@@ -539,6 +588,10 @@ def build_digest(
             topic_alive_label = "unknown"
         fmt = str(_row_get(row, "format_type") or "").strip() or "未标注格式"
         has_images = 1 if _int_or_zero(_row_get(row, "has_images")) else 0
+        post_kind = str(_row_get(row, "post_kind") or "short").strip().lower()
+        if post_kind not in ("short", "long"):
+            post_kind = "short"
+        topic_source = str(_row_get(row, "topic_source") or "").strip() or "未标注"
         samples.append({
             "id": _row_get(row, "id"),
             "content_id": cid or None,
@@ -546,6 +599,8 @@ def build_digest(
             "actual_at": _iso(dt, config),
             "datetime": dt,
             "format_type": fmt,
+            "post_kind": post_kind,
+            "topic_source": topic_source,
             "has_images": has_images,
             "topic_id": _row_get(row, "topic_id"),
             "topic_title": _row_get(row, "topic_title"),
@@ -587,10 +642,21 @@ def build_digest(
         label: _group_stats([s for s in samples if s["time_slot"] == label])
         for label, _lo, _hi in TIME_SLOTS
     }
+    by_post_kind: Dict[str, Dict[str, Any]] = {
+        "short": _group_stats([s for s in samples if s.get("post_kind") == "short"]),
+        "long": _group_stats([s for s in samples if s.get("post_kind") == "long"]),
+    }
+    by_topic_source: Dict[str, Dict[str, Any]] = {}
+    for src in sorted({str(s.get("topic_source") or "未标注") for s in samples}):
+        by_topic_source[src] = _group_stats([s for s in samples if str(s.get("topic_source") or "未标注") == src])
+    # 固定保留「读者提问」分组，便于后续用真实数据观察读者选题效果（没有样本时 measured_count=0）
+    if "读者提问" not in by_topic_source:
+        by_topic_source["读者提问"] = _group_stats([])
 
     anti_bot = _anti_bot_metrics(samples)
     stats_summary = _build_stats_summary(
-        date_str, days_int, samples, overall, by_format, by_images, anti_bot
+        date_str, days_int, samples, overall, by_format, by_images, anti_bot,
+        by_post_kind=by_post_kind, by_topic_source=by_topic_source,
     )
 
     # 4) 复盘备忘：LLM 或纯统计
@@ -604,6 +670,8 @@ def build_digest(
                 by_hour, anti_bot, samples, config=config,
                 by_topic_alive=by_topic_alive,
                 by_time_slot=by_time_slot,
+                by_post_kind=by_post_kind,
+                by_topic_source=by_topic_source,
             )
             digest_system = prompts_loader.load_prompt("digest_summary_system", config)
             res = _call_llm_text(llm, prompt, digest_system, "max")
@@ -672,6 +740,8 @@ def build_digest(
         "by_format": by_format,
         "by_has_images": by_images,
         "by_images": by_images,
+        "by_post_kind": by_post_kind,
+        "by_topic_source": by_topic_source,
         "by_topic_alive": by_topic_alive,
         "by_hour": by_hour,
         "by_time_slot": by_time_slot,

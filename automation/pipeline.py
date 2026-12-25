@@ -21,7 +21,9 @@ from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Seque
 from . import capture as capture_mod
 from . import db as dbmod
 from . import media as media_mod
+from . import predictions as predictions_mod
 from . import prompts_loader
+from . import user_notes as user_notes_mod
 from .config import Config, get_tz, now_iso, parse_datetime, to_iso
 from .llm import extract_json
 from .market import fetch_market_snapshot, format_snapshot_for_prompt
@@ -30,7 +32,10 @@ from .rules import (
     DEFAULT_RECENT_LIMIT,
     DISCLAIMER_NOTE_B,
     DISCLAIMER_STANDARD,
+    LOW_FREQ_COLUMNS,
     check_disclaimer,
+    column_tag_weekly_limit,
+    count_column_tag_usage,
     detect_disclaimer_variant,
     detect_qa_style,
     disclaimer_variant_for_format,
@@ -47,6 +52,7 @@ from .rules import (
     is_settlement_window,
     last_body_sentence,
     load_writing_guidelines,
+    normalize_column_tag,
     normalize_ending,
     relative_time_issues,
     topic_usage_count,
@@ -57,10 +63,14 @@ from .similarity import check_similarity
 # 常量与提示词
 # ---------------------------------------------------------------------------
 
-POST_MAX_CHARS = 500  # JS UTF-16 码元上限（与 orbit.cli.POST_MAX_CHARS 一致）
+POST_MAX_CHARS = 500  # JS UTF-16 码元上限（短帖，与 orbit.cli.POST_MAX_CHARS 一致）
+LONG_POST_MAX_CHARS = 1200  # 长文试验 post_kind=long 上限（短帖仍严格 500）
 MAX_CASH_TAGS = 3
 MAX_TOPIC_TAGS = 1
 SIMILARITY_RECENT_LIMIT = 20
+LONG_POST_WEEKLY_LIMIT = 1
+MAX_LONG_POSTS_PER_DAY = 1
+_post_kind_short = "short"
 
 DEFAULT_FORMATS = (
     "盘面 A1 关键位速评",
@@ -84,7 +94,7 @@ STEP_PREPARE = "pipeline_prepare"
 # 调用处会按 config.prompts_dir 动态加载；仅保留有测试直接引用的向后兼容别名并标注。
 DRAFT_SYSTEM = prompts_loader.load_prompt("pipeline_draft_system")  # 向后兼容别名（测试引用）
 
-_TOPIC_SOURCES = ("常规盘面", "事件", "数据", "热点", "其他", "常规", "爆料")
+_TOPIC_SOURCES = ("常规盘面", "事件", "数据", "热点", "读者提问", "其他", "常规", "爆料")
 _CN_WEEKDAYS = ("周一", "周二", "周三", "周四", "周五", "周六", "周日")
 
 
@@ -201,6 +211,7 @@ def _update_post(
         "first_hand_note", "summary", "outline_json", "draft_text",
         "review_notes_json", "gate_report_json", "final_text", "publish_id",
         "content_id", "review_state", "last_error", "source_origin",
+        "post_kind", "user_note_ids_json",
     }
     updates = {k: v for k, v in fields.items() if k in allowed}
     if not updates:
@@ -299,9 +310,17 @@ def _recent_materials(
     hours: Optional[int] = 48,
     now_dt: Optional[datetime] = None,
 ) -> List[Dict[str, Any]]:
+    """读取近期素材：解析标签/权重，按规范化 URL+标题去重并按可信度×时效权重排序。"""
+    try:
+        from .collect import dedupe_material_rows, material_weight
+    except Exception:  # noqa: BLE001
+        dedupe_material_rows = None  # type: ignore[assignment]
+        material_weight = None  # type: ignore[assignment]
     rows = conn.execute(
-        "SELECT source, external_id, title, url, summary, coin_tags_json, published_at, "
-        "fetched_at FROM materials ORDER BY COALESCE(fetched_at, published_at) DESC, id DESC LIMIT 200"
+        "SELECT source, external_id, title, url, summary, coin_tags_json, "
+        "COALESCE(topic_tags_json, '[]') AS topic_tags_json, "
+        "COALESCE(meta_json, '{}') AS meta_json, published_at, fetched_at "
+        "FROM materials ORDER BY COALESCE(fetched_at, published_at) DESC, id DESC LIMIT 200"
     ).fetchall()
     out: List[Dict[str, Any]] = []
     cutoff = None
@@ -323,19 +342,55 @@ def _recent_materials(
                 tags = [str(x) for x in raw_tags]
         except (ValueError, TypeError):
             tags = []
+        topic_tags: List[str] = []
+        try:
+            raw_topics = json.loads(row["topic_tags_json"]) if row["topic_tags_json"] else []
+            if isinstance(raw_topics, list):
+                topic_tags = [str(x) for x in raw_topics]
+        except (ValueError, TypeError):
+            topic_tags = []
+        meta: Dict[str, Any] = {}
+        try:
+            raw_meta = json.loads(row["meta_json"]) if row["meta_json"] else {}
+            if isinstance(raw_meta, dict):
+                meta = raw_meta
+        except (ValueError, TypeError):
+            meta = {}
+        weight_val = None
+        try:
+            weight_val = float(meta.get("weight")) if meta.get("weight") is not None else None
+        except (TypeError, ValueError):
+            weight_val = None
+        if weight_val is None and material_weight is not None:
+            try:
+                weight_val = float(material_weight(
+                    row["source"], row["url"] or "", ref, now=now_dt,
+                ).get("weight") or 0.5)
+            except Exception:  # noqa: BLE001
+                weight_val = 0.5
         out.append({
             "source": row["source"],
             "external_id": row["external_id"],
             "title": row["title"] or "",
             "summary": row["summary"] or "",
             "url": row["url"] or "",
+            "norm_url": meta.get("norm_url") or row["url"] or "",
             "coin_tags": tags,
+            "topic_tags": topic_tags,
+            "weight": weight_val if weight_val is not None else 0.5,
+            "meta": meta,
             "published_at": row["published_at"],
             "fetched_at": row["fetched_at"],
         })
-        if len(out) >= max(1, int(limit)):
-            break
-    return out
+    if dedupe_material_rows is not None:
+        out, _dropped = dedupe_material_rows(out)
+    # 权重高的优先；同权重保持时间倒序（最新在前）
+    out.sort(
+        key=lambda m: str(m.get("published_at") or m.get("fetched_at") or ""),
+        reverse=True,
+    )
+    out.sort(key=lambda m: -float(m.get("weight") or 0))
+    return out[: max(1, int(limit))]
 
 
 def _safe_market_snapshot(
@@ -529,6 +584,164 @@ def _recent_endings_cn(ctx: Dict[str, Any]) -> str:
 def _material_block_text(materials: Sequence[Mapping[str, Any]]) -> str:
     lines = _format_material_lines(materials, limit=5)
     return "\n".join(lines) if lines else "（暂无与本篇直接相关的素材；不要编造新闻或经历，只能写公开行情数据与判断）"
+
+
+# ---------------------------------------------------------------------------
+# 篇幅（post_kind）/ 用户观点 / 评论种子 / 预测卡 辅助
+# ---------------------------------------------------------------------------
+
+def normalize_post_kind(value: Any) -> str:
+    """把 post_kind 归一化为 short / long（默认 short）。"""
+    s = str(value or "").strip().lower()
+    if s in ("long", "长文", "长帖", "article"):
+        return "long"
+    return "short"
+
+
+def post_kind_of(post: Any) -> str:
+    val = _row_val(post, "post_kind")
+    return normalize_post_kind(val)
+
+
+def max_chars_for_post_kind(kind: Any) -> int:
+    return LONG_POST_MAX_CHARS if normalize_post_kind(kind) == "long" else POST_MAX_CHARS
+
+
+def length_hint_for_post(post: Any) -> str:
+    kind = post_kind_of(post)
+    if kind == "long":
+        return (
+            f"长文试验（post_kind=long）：正文 ≤{LONG_POST_MAX_CHARS} 字（JS UTF-16），"
+            "需要有 3–5 个自然段的完整论证/复盘（信息密度高、不注水），"
+            "依然禁用冒号小标题、问答体、祈使句荐单与站外引流"
+        )
+    return (
+        f"短帖（post_kind=short）：正文 ≤{POST_MAX_CHARS} 字（JS UTF-16），"
+        "节奏紧凑、一段到几段即可"
+    )
+
+
+def length_hint_for_kind(kind: Any) -> str:
+    return length_hint_for_post({"post_kind": normalize_post_kind(kind)})
+
+
+def _select_notes_for_post_safe(
+    conn: sqlite3.Connection,
+    config: Config,
+    post: Any,
+    *,
+    snapshot: Any = None,
+    llm: Any = None,
+    now: Any = None,
+    max_notes: int = 2,
+    save_to_post: bool = True,
+    reserve: bool = True,
+) -> Dict[str, Any]:
+    """安全的 user_notes 选择封装：任何异常都降级为空 block，不阻断主流程。"""
+    empty = {"block": "无", "notes": [], "result": None, "error": None}
+    try:
+        post_id = _row_val(post, "id")
+        res = user_notes_mod.select_fresh_notes_for_post(
+            conn,
+            post,
+            snapshot=snapshot,
+            llm=llm,
+            config=config,
+            now=now,
+            max_notes=max_notes,
+            post_id=post_id,
+            use_llm=llm is not None,
+            reserve=bool(reserve and post_id is not None),
+        )
+        notes = list(res.get("notes") or [])
+        if notes and save_to_post and post_id is not None:
+            user_notes_mod.record_note_ids_for_post(conn, post_id, [n.get("id") for n in notes])
+        return {
+            "block": user_notes_mod.format_user_notes_block(notes),
+            "notes": notes,
+            "result": res,
+            "error": None,
+        }
+    except Exception as e:  # noqa: BLE001
+        return {"block": "无", "notes": [], "result": None, "error": f"{type(e).__name__}: {e}"}
+
+
+def _has_active_user_notes(conn: sqlite3.Connection) -> bool:
+    try:
+        row = conn.execute(
+            "SELECT 1 FROM user_notes WHERE status = 'active' LIMIT 1"
+        ).fetchone()
+        return row is not None
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _release_notes_safe(
+    conn: sqlite3.Connection,
+    config: Optional[Config],
+    post_id: Any,
+    *,
+    reopen_used: bool = False,
+    now: Any = None,
+) -> None:
+    """释放某篇帖子对个人观点的预留（失败/跳过/重置时调用，不提前消费）。"""
+    try:
+        user_notes_mod.release_notes_for_post(
+            conn, post_id, config=config, now=now, reopen_used=reopen_used,
+        )
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _comment_seeds_block(conn: sqlite3.Connection, now_dt: Optional[datetime]) -> Tuple[str, List[Dict[str, Any]]]:
+    try:
+        from . import replies as replies_mod
+        seeds = replies_mod.extract_comment_topic_seeds(conn, days=7, limit=5, now=now_dt)
+        return replies_mod.format_comment_seeds_for_prompt(seeds), seeds
+    except Exception:  # noqa: BLE001
+        return "无（本期暂无可用的读者讨论种子；不要编造读者提问或评论）", []
+
+
+def _count_recent_long_posts(conn: sqlite3.Connection, post_date: Any) -> int:
+    """统计 post_date 之前 6 天及当天已存在的 long 帖（活跃状态）。"""
+    try:
+        day = datetime.strptime(str(post_date), "%Y-%m-%d").date()
+    except (TypeError, ValueError):
+        return 0
+    start = (day - timedelta(days=6)).isoformat()
+    end = day.isoformat()
+    marks = ",".join("?" for _ in TOPIC_USAGE_STATUSES_WITH_PLAN)
+    try:
+        row = conn.execute(
+            f"SELECT COUNT(*) AS c FROM posts WHERE post_kind = 'long' "
+            f"AND COALESCE(post_date, substr(created_at, 1, 10)) BETWEEN ? AND ? "
+            f"AND status IN ({marks})",
+            (start, end) + tuple(TOPIC_USAGE_STATUSES_WITH_PLAN),
+        ).fetchone()
+        return int(row["c"] or 0) if row is not None else 0
+    except Exception:  # noqa: BLE001
+        return 0
+
+
+TOPIC_USAGE_STATUSES_WITH_PLAN = (
+    "planned", "outlined", "drafted", "reviewed",
+    "ready", "publishing", "published",
+)
+
+
+def _post_kind_plan_hint(conn: sqlite3.Connection, post_date: Any) -> str:
+    used = _count_recent_long_posts(conn, post_date)
+    remaining = max(0, LONG_POST_WEEKLY_LIMIT - used)
+    if remaining <= 0:
+        return (
+            f"长文试验（post_kind=long）本周额度已用完（近 7 天已有 {used} 篇，上限 {LONG_POST_WEEKLY_LIMIT} 篇/周），"
+            "今天所有条目必须填 post_kind=\"short\"（≤500 字）。"
+        )
+    return (
+        f"长文试验（post_kind=long）每周最多 {LONG_POST_WEEKLY_LIMIT} 篇；近 7 天已排 {used} 篇，"
+        f"今天最多可排 {min(remaining, MAX_LONG_POSTS_PER_DAY)} 篇 long（仅限高信息量复盘/专题/清单，≤1200 字），"
+        "其余条目一律填 post_kind=\"short\"（≤500 字）；不确定就填 short。"
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -811,6 +1024,8 @@ def _normalize_topic_source(raw: Any) -> str:
         return "数据"
     if "热点" in ts or "热搜" in ts:
         return "热点"
+    if "读者" in ts or "提问" in ts or "评论" in ts or "粉丝" in ts:
+        return "读者提问"
     if "爆料" in ts or "吃瓜" in ts:
         return "爆料"
     return "其他"
@@ -839,22 +1054,21 @@ def _normalize_plan_item(raw: Any, index: int) -> Dict[str, Any]:
     public_data_angle = raw.get("public_data_angle")
     if public_data_angle in (None, ""):
         public_data_angle = raw.get("first_hand_note") or raw.get("first_hand")
-    column_tag_raw = raw.get("column_tag")
-    column_tag: Optional[str] = None
-    if column_tag_raw not in (None, ""):
-        ct = str(column_tag_raw).strip()
-        if "LinLey" in ct or "风控笔记" in ct:
-            column_tag = "【LinLey 风控笔记】"
-        else:
-            column_tag = None
+    column_tag: Optional[str] = normalize_column_tag(raw.get("column_tag"))
+    pred_id_raw = raw.get("prediction_event_id")
+    prediction_event_id = (
+        None if pred_id_raw in (None, "") else str(pred_id_raw).strip() or None
+    )
     return {
         "index": index,
         "target_at": target,
         "format_type": str(format_type).strip() or DEFAULT_FORMATS[index % len(DEFAULT_FORMATS)],
         "ending_type_raw": ending_raw,
+        "post_kind": normalize_post_kind(raw.get("post_kind") or raw.get("kind") or raw.get("length")),
         "topic_id": None if topic_id in (None, "") else str(topic_id).strip(),
         "topic_title": None if topic_title in (None, "") else str(topic_title).strip().lstrip("#").strip() or None,
         "topic_source": _normalize_topic_source(raw.get("topic_source") or raw.get("source") or "其他"),
+        "prediction_event_id": prediction_event_id,
         "summary": str(raw.get("summary") or raw.get("angle") or raw.get("title") or "").strip(),
         "public_data_angle": "" if public_data_angle in (None, "") else str(public_data_angle).strip(),
         "first_hand_note": "" if public_data_angle in (None, "") else str(public_data_angle).strip(),
@@ -995,18 +1209,126 @@ def _repair_plan_topics(
         item["topic_source"] = ts
 
 
-def _repair_plan_column_tags(items: List[Dict[str, Any]], warnings: List[str]) -> None:
-    """栏目名适度使用：最多约 1/3 且不超过 3 篇，其余清空。"""
-    tagged = [it for it in items if it.get("column_tag")]
-    if not tagged:
-        return
-    max_tags = max(1, min(3, len(items) // 3 + (1 if len(items) % 3 else 0)))
-    keep_ids = {id(it) for it in tagged[:max_tags]}
+def _repair_plan_column_tags(
+    items: List[Dict[str, Any]],
+    warnings: List[str],
+    *,
+    conn: Optional[sqlite3.Connection] = None,
+    post_date: Any = None,
+) -> None:
+    """栏目名适度使用 + 低频栏目周上限：
+    - 【LinLey 风控笔记】：单日约 1/3 且 ≤3 篇，一周最多 7 篇；
+    - 【周数据复盘】：单日 ≤1、每周最多 1 次（低频固定栏目）。
+    """
+    # 先按白名单归一化并按单日规则裁剪
     for it in items:
-        if it.get("column_tag") and id(it) not in keep_ids:
+        if it.get("column_tag"):
+            it["column_tag"] = normalize_column_tag(it.get("column_tag"))
+    weekly_used: Dict[str, int] = {}
+    if conn is not None:
+        for tag in LOW_FREQ_COLUMNS.keys():
+            weekly_used[tag] = count_column_tag_usage(conn, tag, days=7, ref_date=post_date)
+    kept_per_tag: Dict[str, int] = {}
+    total_kept = 0
+    daily_cap_ratio = max(1, len(items) // 3 + (1 if len(items) % 3 else 0))
+    for it in items:
+        tag = it.get("column_tag")
+        if not tag:
+            continue
+        cfg = LOW_FREQ_COLUMNS.get(tag) or {}
+        daily_abs = int(cfg.get("daily_max_abs") or 3)
+        daily_ratio = float(cfg.get("daily_max_ratio") or (1.0 / 3.0))
+        daily_limit = max(1, min(daily_abs, int(len(items) * daily_ratio + 0.999)))
+        if tag == "【LinLey 风控笔记】":
+            daily_limit = min(daily_limit, daily_cap_ratio)
+        week_limit = int(cfg.get("max_per_week") or 7)
+        used_before = int(weekly_used.get(tag, 0))
+        kept_tag = int(kept_per_tag.get(tag, 0))
+        if used_before + kept_tag >= week_limit:
+            warnings.append(
+                f"栏目「{tag}」本周已达上限（近 7 天已用 {used_before} 篇 / 上限 {week_limit}），已清空该篇栏目名"
+            )
             it["column_tag"] = None
-    if len(tagged) > max_tags:
-        warnings.append(f"栏目名挂载过多（{len(tagged)} 篇），已保留前 {max_tags} 篇，其余清空")
+            continue
+        if kept_tag >= daily_limit:
+            warnings.append(f"栏目「{tag}」单日挂载过多，已清空多余篇目（单日最多 {daily_limit} 篇）")
+            it["column_tag"] = None
+            continue
+        kept_per_tag[tag] = kept_tag + 1
+        total_kept += 1
+    if total_kept > max(1, min(3, len(items) // 3 + (1 if len(items) % 3 else 0)) + sum(
+        1 for it in items if it.get("column_tag") == "【周数据复盘】"
+    )):
+        # 总量兜底（风控笔记与周复盘可各占额度，但不要篇篇都挂）
+        max_total = max(1, min(4, len(items) // 2 + 1))
+        if total_kept > max_total:
+            dropped = 0
+            for it in items:
+                if it.get("column_tag") and total_kept > max_total:
+                    it["column_tag"] = None
+                    total_kept -= 1
+                    dropped += 1
+            if dropped:
+                warnings.append(f"栏目名挂载过多，已清空 {dropped} 篇（保留最必需的篇目）")
+
+
+def _repair_plan_post_kinds(
+    items: List[Dict[str, Any]],
+    warnings: List[str],
+    *,
+    conn: Optional[sqlite3.Connection] = None,
+    post_date: Any = None,
+) -> None:
+    """长文试验默认关闭：每周 ≤1 篇、每天 ≤1 篇；超额自动降级 short。"""
+    used_before = _count_recent_long_posts(conn, post_date) if conn is not None else 0
+    quota = max(0, LONG_POST_WEEKLY_LIMIT - used_before)
+    kept_today = 0
+    for it in items:
+        kind = normalize_post_kind(it.get("post_kind"))
+        if kind != "long":
+            it["post_kind"] = "short"
+            continue
+        if quota <= 0:
+            warnings.append("长文试验（post_kind=long）本周额度已用完，已降级为 short")
+            it["post_kind"] = "short"
+            continue
+        if kept_today >= MAX_LONG_POSTS_PER_DAY:
+            warnings.append(f"长文试验每天最多 {MAX_LONG_POSTS_PER_DAY} 篇，已将其余降级为 short")
+            it["post_kind"] = "short"
+            continue
+        kept_today += 1
+        quota -= 1
+        it["post_kind"] = "long"
+
+
+def _repair_plan_predictions(
+    items: List[Dict[str, Any]],
+    listing: Mapping[str, Any],
+    warnings: List[str],
+) -> None:
+    """只接受本地可用预测卡候选；无效/过期/不存在的一律清空，不硬凑。"""
+    valid_ids = {
+        str(c.get("prediction_event_id"))
+        for c in (listing.get("cards") or [])
+        if isinstance(c, Mapping) and c.get("usable") and c.get("prediction_event_id")
+    }
+    used_cards: Dict[str, int] = {}
+    for it in items:
+        pid = it.get("prediction_event_id")
+        if not pid:
+            it["prediction_event_id"] = None
+            continue
+        pid_s = str(pid).strip()
+        if pid_s not in valid_ids:
+            warnings.append(f"预测卡 eventId={pid_s} 不在可用候选（不存在/已过期/无效），已清空")
+            it["prediction_event_id"] = None
+            continue
+        if used_cards.get(pid_s, 0) >= 1:
+            warnings.append(f"预测卡 eventId={pid_s} 已在同批另一条使用，已清空避免重复挂卡")
+            it["prediction_event_id"] = None
+            continue
+        used_cards[pid_s] = used_cards.get(pid_s, 0) + 1
+        it["prediction_event_id"] = pid_s
 
 
 def _repair_plan_endings(items: List[Dict[str, Any]], ctx: Dict[str, Any]) -> None:
@@ -1065,6 +1387,8 @@ def plan_day(
     *,
     rng: Optional[random.Random] = None,
     now: Any = None,
+    market_fetcher: Optional[Callable[..., Any]] = None,
+    snapshot_override: Any = None,
 ) -> Dict[str, Any]:
     """生成某天的轻量发帖日计划并写入 posts（status='planned'）。"""
     started_iso = _now(config)
@@ -1153,6 +1477,28 @@ def plan_day(
         now_local_dt.hour * 60 + now_local_dt.minute + 15 if is_today else 0
     )
 
+    # 读者评论种子 / 个人观点 / 预测卡 / 长文额度
+    comment_seeds_block, comment_seeds = _comment_seeds_block(conn, now_local_dt)
+    prediction_listing = predictions_mod.list_available_cards(config, now=now_local_dt)
+    prediction_cards_block = predictions_mod.cards_block_for_plan(prediction_listing)
+    post_kind_plan_hint = _post_kind_plan_hint(conn, post_date)
+    user_notes_block = "无"
+    if _has_active_user_notes(conn):
+        snap_for_notes: Any = None
+        if isinstance(snapshot_override, dict):
+            snap_for_notes = snapshot_override
+        elif isinstance(snapshot_override, tuple) and snapshot_override:
+            snap_for_notes = snapshot_override[0]
+        else:
+            snap_for_notes, _snap_err = _safe_market_snapshot(config, market_fetcher)
+        try:
+            plan_notes = user_notes_mod.select_fresh_notes_for_plan(
+                conn, snapshot=snap_for_notes, config=config, now=now_local_dt, limit=4,
+            )
+            user_notes_block = user_notes_mod.format_user_notes_block(plan_notes.get("notes"))
+        except Exception:  # noqa: BLE001
+            user_notes_block = "无"
+
     prompt = prompts_loader.render_prompt(
         "pipeline_plan_user",
         {
@@ -1167,6 +1513,10 @@ def plan_day(
             "quiet_start": quiet_start,
             "quiet_end": quiet_end,
             "now_hhmm": now_hhmm,
+            "post_kind_plan_hint": post_kind_plan_hint,
+            "comment_seeds_block": comment_seeds_block,
+            "user_notes_block": user_notes_block,
+            "prediction_cards_block": prediction_cards_block,
             "guidelines_summary": guidelines.get("summary", ""),
             "recent_context": format_recent_context_for_prompt(ctx),
             "topic_lines": (
@@ -1243,8 +1593,10 @@ def plan_day(
         }, idx))
         warnings.append(f"LLM 返回不足 {min_posts} 条，已补齐到 {min_posts} 条")
 
-    # 5) 栏目名 / 话题校验（不自动补挂；规避已用 ≥2 次、下架、常驻 123/157）
-    _repair_plan_column_tags(items, warnings)
+    # 5) 预测卡 / 长文试验 / 栏目名 / 话题校验（不自动补挂；规避已用 ≥2 次、下架、常驻 123/157）
+    _repair_plan_predictions(items, prediction_listing, warnings)
+    _repair_plan_post_kinds(items, warnings, conn=conn, post_date=post_date)
+    _repair_plan_column_tags(items, warnings, conn=conn, post_date=post_date)
     _repair_plan_topics(conn, items, ctx, warnings)
 
     # 6) 时间排期修整（静默时段多窗口 / 最小间隔 / 非整点抖动 / 当天不早于 now+15）
@@ -1292,14 +1644,15 @@ def plan_day(
                 "INSERT INTO posts("
                 "post_date, seq_no, status, target_at, format_type, column_tag, topic_id, "
                 "topic_title, ending_type, has_images, topic_source, first_hand_note, "
-                "summary, source_origin, created_at, updated_at"
-                ") VALUES (?, ?, 'planned', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'auto', ?, ?)",
+                "summary, post_kind, prediction_event_id, source_origin, created_at, updated_at"
+                ") VALUES (?, ?, 'planned', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'auto', ?, ?)",
                 (
                     post_date, seq, item.get("target_at"), item.get("format_type"),
                     item.get("column_tag"), item.get("topic_id"), item.get("topic_title"),
                     item.get("ending_type"), int(item.get("has_images") or 0),
                     item.get("topic_source"), public_angle,
-                    item.get("summary"), now_s, now_s,
+                    item.get("summary"), normalize_post_kind(item.get("post_kind")),
+                    item.get("prediction_event_id"), now_s, now_s,
                 ),
             )
             pid = int(cur.lastrowid)
@@ -1312,6 +1665,8 @@ def plan_day(
                 "format_type": item.get("format_type"),
                 "column_tag": item.get("column_tag"),
                 "ending_type": item.get("ending_type"),
+                "post_kind": normalize_post_kind(item.get("post_kind")),
+                "prediction_event_id": item.get("prediction_event_id"),
                 "topic_id": item.get("topic_id"),
                 "topic_title": item.get("topic_title"),
                 "topic_source": item.get("topic_source"),
@@ -1384,21 +1739,34 @@ def _topic_context(conn: sqlite3.Connection, post: sqlite3.Row) -> Optional[Dict
 
 
 def _format_post_meta(post: sqlite3.Row) -> str:
+    kind = post_kind_of(post)
+    topic_source = str(_row_val(post, "topic_source") or "").strip()
+    source_line = f"选题来源：{topic_source or '未标注'}"
+    if topic_source == "读者提问":
+        source_line += "（确实源自读者评论；可自然承接如「上回有人问……」，但不编造没发生过的评论、不挂 @、不泄露账号/联系方式）"
+    elif "爆料" in topic_source or "吃瓜" in topic_source:
+        source_line += "（爆料/吃瓜：彻底打码、问事不问人、不写 @/链接/账号名）"
     lines = [
         f"发布日期：{post['post_date'] or ''}",
         f"目标发布时间：{post['target_at'] or '未定'}",
+        f"篇幅：{length_hint_for_post(post)}",
         f"格式/类型：{post['format_type'] or '未定'}",
+        f"{source_line}",
         f"话题：{post['topic_title'] or '无'}"
         + (f"（topic_id={post['topic_id']}）" if post["topic_id"] else ""),
-        f"栏目名：{post['column_tag'] or '不挂'}（如挂则只在开头写【LinLey 风控笔记】一行）",
+        f"栏目名：{post['column_tag'] or '不挂'}（如挂则只在开头写【LinLey 风控笔记】/【周数据复盘】一行）",
         f"结尾要求：{post['ending_type'] or '未指定'}",
         f"是否配图：{'是（计划配图，需 2 张互补）' if int(post['has_images'] or 0) else '否'}",
         f"选题摘要/角度：{post['summary'] or '无'}",
     ]
+    pred = _row_val(post, "prediction_event_id")
+    if pred:
+        lines.append(f"预测卡 eventId：{pred}")
     angle = post["first_hand_note"] if "first_hand_note" in post.keys() else None
     if angle:
         lines.append(
-            f"公开数据/新闻切入点（只限公开可核验数据，禁止编写个人看盘/持仓细节）：{angle}"
+            f"公开数据/新闻切入点（只限公开可核验数据，禁止编写个人看盘/持仓细节；"
+            f"不是用户个人原话，用户真实看盘原话见 user_notes_block）：{angle}"
         )
     return "\n".join(lines)
 
@@ -1408,6 +1776,9 @@ def run_outline(
     config: Config,
     llm: Any,
     post_id: int,
+    *,
+    market_fetcher: Optional[Callable[..., Any]] = None,
+    snapshot_override: Any = None,
 ) -> Dict[str, Any]:
     """生成 3 个差异化结构骨架并独立盲评选出最佳，写入 outline_json。"""
     started_iso = _now(config)
@@ -1440,6 +1811,22 @@ def run_outline(
     materials_block = _material_block_text(materials)
     recent_ctx_text = format_recent_context_for_prompt(ctx_for_prompt)
     post_meta = _format_post_meta(post)
+    length_hint = length_hint_for_post(post)
+    user_notes_block = "无"
+    notes_error: Optional[str] = None
+    if _has_active_user_notes(conn):
+        snap_for_notes: Any = None
+        if isinstance(snapshot_override, dict):
+            snap_for_notes = snapshot_override
+        elif isinstance(snapshot_override, tuple) and snapshot_override:
+            snap_for_notes = snapshot_override[0]
+        else:
+            snap_for_notes, _snap_err = _safe_market_snapshot(config, market_fetcher)
+        notes_res = _select_notes_for_post_safe(
+            conn, config, post, snapshot=snap_for_notes, llm=llm, now=now_dt,
+        )
+        user_notes_block = notes_res.get("block") or "无"
+        notes_error = notes_res.get("error")
     topic_line = "无指定话题"
     if topic:
         topic_line = (
@@ -1451,8 +1838,10 @@ def run_outline(
         "pipeline_outline_user",
         {
             "post_meta": post_meta,
+            "length_hint": length_hint,
             "topic_line": topic_line,
             "materials_block": materials_block,
+            "user_notes_block": user_notes_block,
             "recent_context": recent_ctx_text,
             "guidelines_summary": guidelines.get("summary", ""),
         },
@@ -1462,9 +1851,11 @@ def run_outline(
         "【帖子元信息】\n" + post_meta,
         "【对应话题】\n" + topic_line,
         "【本篇素材】\n" + materials_block,
+        "【用户本人真实看盘原话（须保留立场，不可歪曲/编造）】\n" + user_notes_block,
         "【近期钩子/结构/结尾（避免雷同）】\n" + recent_ctx_text,
         "【核心要求】\n生成 3 个结构骨架：钩子≤30字、信息增量、以 BTC/ETH 交易者视角并落回加密、"
-        "避开近期结构与钩子、结尾按元信息（问句/陈述，提问可选）、合规不编造。",
+        "避开近期结构与钩子、结尾按元信息（问句/陈述，提问可选）、合规不编造、"
+        "篇幅按元信息要求（短帖 ≤500 / 长文 ≤1200）、有用户原话时不得歪曲立场。",
     ])
 
     try:
@@ -1481,6 +1872,7 @@ def run_outline(
         )
     except Exception as e:  # noqa: BLE001
         _update_post(conn, int(post["id"]), config, last_error=str(e))
+        _release_notes_safe(conn, config, int(post["id"]))
         _record_step(
             conn, config, STEP_OUTLINE, post_id=int(post["id"]), started_iso=started_iso,
             start_monotonic=started_mono, status="error", summary="生成骨架失败", error_text=str(e),
@@ -1518,6 +1910,7 @@ def run_outline(
             last_error=None,
         )
     except Exception as e:  # noqa: BLE001
+        _release_notes_safe(conn, config, int(post["id"]))
         _record_step(
             conn, config, STEP_OUTLINE, post_id=int(post["id"]), started_iso=started_iso,
             start_monotonic=started_mono, status="error", summary="写入骨架失败", error_text=str(e),
@@ -1563,6 +1956,8 @@ def _draft_prompt(
     *,
     materials_block: str = "",
     now_local: str = "",
+    user_notes_block: str = "无",
+    length_hint: str = "",
 ) -> str:
     outline_text = _json_dumps(outline) if not isinstance(outline, str) else outline
     if len(outline_text) > 2500:
@@ -1581,12 +1976,14 @@ def _draft_prompt(
             "outline_text": outline_text,
             "snapshot_text": snapshot_text,
             "materials_block": materials_block or _material_block_text([]),
+            "user_notes_block": user_notes_block or "无",
             "recent_ctx_text": recent_ctx_text,
             "guidelines_summary": guidelines_summary,
             "ending_hint": ending_hint,
             "tag_hint": tag_hint,
             "now_local": now_local or _now_local_text(config),
             "disclaimer_hint": disclaimer_variant,
+            "length_hint": length_hint or length_hint_for_post(post),
         },
         config=config,
     )
@@ -1650,22 +2047,31 @@ def run_draft(
     now_local = _now_local_text(config)
     post_meta = _format_post_meta(post)
     outline_text = _json_dumps(outline)
+    length_hint = length_hint_for_post(post)
+    notes_res = _select_notes_for_post_safe(
+        conn, config, post, snapshot=snap, llm=llm, now=now_dt,
+    )
+    user_notes_block = notes_res.get("block") or "无"
+    notes_error = notes_res.get("error")
     task_prompt = _draft_prompt(
         post, outline, snapshot_text, guidelines.get("summary", ""),
         recent_ctx_text,
         config=config,
         materials_block=materials_block,
         now_local=now_local,
+        user_notes_block=user_notes_block,
+        length_hint=length_hint,
     )
     judge_context = "\n\n".join([
         "【帖子元信息】\n" + post_meta,
         "【选定骨架】\n" + (outline_text[:1500] + ("…" if len(outline_text) > 1500 else "")),
         "【实时行情快照（数字必须一致，缺失不编造）】\n" + snapshot_text,
         "【本篇相关素材（带日期/来源）】\n" + materials_block,
+        "【用户本人真实看盘原话（须保留立场，不可歪曲/编造）】\n" + user_notes_block,
         "【近期钩子/结尾（避免雷同）】\n" + recent_ctx_text,
         "【当前时间与结尾】\n" + now_local + "；" + _ending_hint_for(post),
         "【核心标准】\n像真人交易者、有判断和失效条件、落回 BTC/ETH 或加密影响、$币种只挂正文讲到的资产、"
-        "不用冒号标签/问答体、有规范风险提示句。",
+        "不用冒号标签/问答体、有规范风险提示句；篇幅严格遵守元信息（短帖 ≤500 / 长文 ≤1200）。",
     ])
 
     try:
@@ -1682,6 +2088,7 @@ def run_draft(
         )
     except Exception as e:  # noqa: BLE001
         _update_post(conn, int(post["id"]), config, last_error=str(e))
+        _release_notes_safe(conn, config, int(post["id"]))
         _record_step(
             conn, config, STEP_DRAFT, post_id=int(post["id"]), started_iso=started_iso,
             start_monotonic=started_mono, status="error", summary="生成初稿失败", error_text=str(e),
@@ -1693,6 +2100,7 @@ def run_draft(
     if not draft_text.strip():
         err = "LLM 返回空初稿"
         _update_post(conn, int(post["id"]), config, last_error=err)
+        _release_notes_safe(conn, config, int(post["id"]))
         _record_step(
             conn, config, STEP_DRAFT, post_id=int(post["id"]), started_iso=started_iso,
             start_monotonic=started_mono, status="error", summary=err, error_text=err,
@@ -1707,6 +2115,7 @@ def run_draft(
             last_error=None,
         )
     except Exception as e:  # noqa: BLE001
+        _release_notes_safe(conn, config, int(post["id"]))
         _record_step(
             conn, config, STEP_DRAFT, post_id=int(post["id"]), started_iso=started_iso,
             start_monotonic=started_mono, status="error", summary="写入初稿失败", error_text=str(e),
@@ -1716,6 +2125,8 @@ def run_draft(
     warnings: List[str] = []
     if market_error:
         warnings.append(f"行情快照获取失败：{market_error}")
+    if notes_error:
+        warnings.append(f"个人观点选材异常（已按无观点处理）：{notes_error}")
     step_status = "warn" if warnings else "ok"
     score = picked_map.get("score")
     chosen_index = picked_map.get("chosen_index")
@@ -1765,6 +2176,9 @@ def _review_prompt(
     materials_block: str,
     now_local: str,
     config: Optional[Config] = None,
+    *,
+    user_notes_block: str = "无",
+    length_hint: str = "",
 ) -> str:
     recent_posts = ctx.get("recent_posts") or []
     recent_block = _recent_structured_block(recent_posts, limit=10) or "（暂无历史帖子）"
@@ -1778,9 +2192,11 @@ def _review_prompt(
             "draft_text": draft_text,
             "snapshot_text": snapshot_text,
             "materials_block": materials_block,
+            "user_notes_block": user_notes_block or "无",
             "recent_block": recent_block,
             "recent_endings": _recent_endings_cn(ctx),
             "guidelines_summary": guidelines_summary,
+            "length_hint": length_hint or length_hint_for_post(post),
         },
         config=config,
     )
@@ -1839,6 +2255,8 @@ def _rewrite_prompt(
     now_local: str = "",
     ending_hint: str = "",
     disclaimer_hint: str = "",
+    user_notes_block: str = "无",
+    length_hint: str = "",
 ) -> str:
     issue_lines = []
     for i, it in enumerate(issues or [], start=1):
@@ -1859,12 +2277,14 @@ def _rewrite_prompt(
             ),
             "snapshot_text": snapshot_text,
             "materials_block": materials_block or _material_block_text([]),
+            "user_notes_block": user_notes_block or "无",
             "recent_ctx_text": recent_ctx_text,
             "outline_text": outline_text or "（未保存骨架，按当前正文结构微调）",
             "now_local": now_local or _now_local_text(config),
             "ending_hint": ending_hint or _ending_hint_for(post),
             "disclaimer_hint": disclaimer_hint or disclaimer_variant_for_format(post["format_type"]),
             "guidelines_summary": guidelines_summary,
+            "length_hint": length_hint or length_hint_for_post(post),
         },
         config=config,
     )
@@ -1937,6 +2357,12 @@ def run_review(
     outline_raw = post["outline_json"] if "outline_json" in post.keys() else None
     outline_text = str(outline_raw or "")[:2500]
     rewrite_guidelines = load_writing_guidelines(config, for_stage="rewrite")
+    length_hint = length_hint_for_post(post)
+    notes_res = _select_notes_for_post_safe(
+        conn, config, post, snapshot=snap, llm=llm, now=now_dt,
+    )
+    user_notes_block = notes_res.get("block") or "无"
+    notes_error = notes_res.get("error")
 
     rounds: List[Dict[str, Any]] = []
     final_verdict: Optional[Dict[str, Any]] = None
@@ -1945,6 +2371,7 @@ def run_review(
             review_prompt = _review_prompt(
                 post, current_text, snapshot_text, guidelines.get("summary", ""),
                 ctx_for_prompt, materials_block, now_local, config=config,
+                user_notes_block=user_notes_block, length_hint=length_hint,
             )
             review_system = prompts_loader.load_prompt("pipeline_review_system", config)
             verdict_raw = llm.generate_json(review_prompt, system=review_system, effort="max")
@@ -1975,6 +2402,8 @@ def run_review(
                 now_local=now_local,
                 ending_hint=_ending_hint_for(post),
                 disclaimer_hint=disclaimer_hint,
+                user_notes_block=user_notes_block,
+                length_hint=length_hint,
             )
             rewrite_system = prompts_loader.load_prompt("pipeline_rewrite_system", config)
             rewrite_res = llm.generate_text(rewrite, system=rewrite_system, effort="max")
@@ -1988,6 +2417,7 @@ def run_review(
             current_text = new_text
     except Exception as e:  # noqa: BLE001
         _update_post(conn, int(post["id"]), config, last_error=str(e))
+        _release_notes_safe(conn, config, int(post["id"]))
         _record_step(
             conn, config, STEP_REVIEW, post_id=int(post["id"]), started_iso=started_iso,
             start_monotonic=started_mono, status="error", summary="审稿/重写失败", error_text=str(e),
@@ -2013,6 +2443,8 @@ def run_review(
     }
     if market_error:
         notes["market_error"] = market_error
+    if notes_error:
+        notes["user_notes_error"] = notes_error
 
     try:
         _update_post(
@@ -2023,6 +2455,7 @@ def run_review(
             last_error=None,
         )
     except Exception as e:  # noqa: BLE001
+        _release_notes_safe(conn, config, int(post["id"]))
         _record_step(
             conn, config, STEP_REVIEW, post_id=int(post["id"]), started_iso=started_iso,
             start_monotonic=started_mono, status="error", summary="写入审稿结果失败", error_text=str(e),
@@ -2051,7 +2484,10 @@ def run_review(
         "summary": final_verdict.get("summary") or "",
         "draft_text": current_text,
         "review_notes": notes,
-        "warnings": [f"行情快照获取失败：{market_error}"] if market_error else [],
+        "warnings": (
+            ([f"行情快照获取失败：{market_error}"] if market_error else [])
+            + ([f"个人观点选材异常（已按无观点处理）：{notes_error}"] if notes_error else [])
+        ),
     }
 
 
@@ -2092,6 +2528,91 @@ def _run_lint(text: str) -> Dict[str, Any]:
     """只 import 调用 orbit.cli.lint_text，不修改 orbit/。"""
     from orbit.cli import lint_text
     return lint_text(text)
+
+
+# 冒号标签精准判定（gate 层二次校验，不动 orbit/cli.py）：
+# orbit.cli.lint_text 的行首正则 `^\s*([^\n：:]{1,12})[：:]` 会把
+# 「拆开更直白。OKX 16:45」「今天 16:00 的结算」「#话题：标题」误判为冒号标签。
+# 这里基于正文重新判定：放行时间戳、话题标签内部冒号、带断句符或较长的正文句；
+# 仍硬拦截真正的行首短冒号标签与已知标签词 + 冒号。
+_COLON_KNOWN_LABELS = (
+    "我的看法", "我的判断", "我的观点", "我的计划", "我的结论", "说人话", "简单来说",
+    "一句话", "先说结论", "划重点", "总结", "结论", "注意", "提醒", "原因", "答案",
+    "问题", "建议", "目标", "看法", "判断",
+)
+_COLON_KNOWN_LABEL_RE = re.compile(
+    r"(?:" + "|".join(re.escape(w) for w in _COLON_KNOWN_LABELS) + r")[：:]"
+)
+_COLON_TIME_RE = re.compile(r"(?<!\d)\d{1,2}\s*([：:])\s*\d{2}(?!\d)")
+_COLON_HASHTAG_RE = re.compile(r"#[^\s#]+")
+_COLON_SENTENCE_BREAK_CHARS = "。！？!?；;…"
+_COLON_SHORT_LABEL_MAX_LEN = 12
+_COLON_LABEL_HINT = "（改成自然口语过渡，如「我觉得…」「说白了…」，禁用 xx：式标签）"
+
+
+def detect_colon_labels(text: Any) -> List[str]:
+    """精准识别正文里的冒号标签/冒号小标题，返回命中的标签描述列表（去重保序）。"""
+    s = str(text or "")
+    if not s.strip():
+        return []
+    hits: List[str] = []
+    tag_spans = [(m.start(), m.end()) for m in _COLON_HASHTAG_RE.finditer(s)]
+    time_colons = {m.start(1) for m in _COLON_TIME_RE.finditer(s)}
+
+    # 1) 已知标签词 + 冒号（全文扫描，先屏蔽话题标签内部，避免「#交易建议：…」误杀）
+    masked_chars = list(s)
+    for start, end in tag_spans:
+        for i in range(start, min(end, len(masked_chars))):
+            if masked_chars[i] not in "\r\n":
+                masked_chars[i] = " "
+    masked = "".join(masked_chars)
+    for m in _COLON_KNOWN_LABEL_RE.finditer(masked):
+        hits.append(m.group(0))
+
+    # 2) 行首短冒号标签
+    pos = 0
+    for raw_line in s.splitlines(keepends=True):
+        line = raw_line.rstrip("\r\n")
+        line_start = pos
+        pos += len(raw_line)
+        stripped = line.lstrip()
+        if not stripped:
+            continue
+        lead = len(line) - len(stripped)
+        colon_idx = -1
+        for i, ch in enumerate(stripped):
+            if ch in "：:":
+                colon_idx = i
+                break
+        if colon_idx < 0:
+            continue
+        abs_colon = line_start + lead + colon_idx
+        prefix = stripped[:colon_idx].strip()
+        # 放行 1：话题标签内部冒号（如 #美股资产年终复盘：2027第一波行情花落谁家？）
+        if any(start <= abs_colon < end for start, end in tag_spans):
+            continue
+        # 放行 2：HH:MM 时间戳（如 OKX 16:45 快照 / 今天 16:00 的结算）
+        if abs_colon in time_colons:
+            continue
+        # 放行 2.1：URL 协议头（http:// / https://）不是冒号标签
+        if s[abs_colon:abs_colon + 3] in ("://", "：//"):
+            continue
+        # 放行 3：冒号前已超过短标签长度（正文长句）
+        if len(prefix) > _COLON_SHORT_LABEL_MAX_LEN:
+            continue
+        # 放行 4：冒号前含句号/问号/感叹号/分号等断句符（如 拆开更直白。OKX 16:45）
+        if any(ch in prefix for ch in _COLON_SENTENCE_BREAK_CHARS):
+            continue
+        # 放行 5：空前缀或纯数字/点/横线/空格
+        if not prefix or re.fullmatch(r"[0-9:.\-\s]+", prefix):
+            continue
+        hits.append(prefix + "：")
+    return list(dict.fromkeys(hits))
+
+
+def format_colon_label_error(hits: Sequence[str]) -> str:
+    uniq = list(dict.fromkeys(str(h) for h in hits if str(h)))
+    return "冒号标签/冒号小标题：" + "、".join(uniq[:5]) + _COLON_LABEL_HINT
 
 
 def run_gate(
@@ -2148,23 +2669,44 @@ def run_gate(
             warnings.append("审稿未通过但 allow_failed_review=True，已人工放行")
 
     # 1) 复用 orbit.cli.lint_text
+    #    注意：orbit.cli 是短帖发布器，硬编码 500 字上限；长文试验（post_kind=long）由
+    #    本函数按 LONG_POST_MAX_CHARS 自行校验，因此这里过滤掉 lint 的短帖过长报错。
+    post_kind = post_kind_of(post)
+    max_chars = max_chars_for_post_kind(post_kind)
     lint_res: Dict[str, Any] = {"errors": [], "warnings": [], "infos": [], "stats": {}}
     try:
         lint_res = _run_lint(text) or lint_res
     except Exception as e:  # noqa: BLE001
         errors.append(f"lint 执行失败：{e}")
-    errors.extend(str(x) for x in (lint_res.get("errors") or []))
+    lint_errors = [str(x) for x in (lint_res.get("errors") or [])]
+    # 冒号标签：orbit.cli 的粗暴行首正则会误杀时间/话题标签内部冒号，
+    # 这里丢弃它的冒号标签 error，改由 detect_colon_labels 基于正文精准二次判定。
+    lint_colon_errors = [e for e in lint_errors if e.startswith("冒号标签/冒号小标题")]
+    lint_errors = [e for e in lint_errors if not e.startswith("冒号标签/冒号小标题")]
+    if post_kind == "long":
+        lint_errors = [e for e in lint_errors if "正文过长" not in e]
+    errors.extend(lint_errors)
+    colon_hits = detect_colon_labels(text)
+    if colon_hits:
+        errors.append(format_colon_label_error(colon_hits))
     warnings.extend(str(x) for x in (lint_res.get("warnings") or []))
     infos.extend(str(x) for x in (lint_res.get("infos") or []))
     stats = dict(lint_res.get("stats") or {})
 
-    # 2) 字数 ≤500（JS UTF-16 码元）
+    # 2) 字数：短帖 ≤500（严格不变）；长文试验 post_kind=long ≤1200（JS UTF-16 码元）
     js_len = _js_len(text)
-    if js_len > POST_MAX_CHARS and not any("过长" in e or "超长" in e for e in errors):
-        errors.append(f"字数超限：{js_len} 字（上限 {POST_MAX_CHARS}，JS UTF-16 码元）")
+    if js_len > max_chars and not any("过长" in e or "超长" in e for e in errors):
+        errors.append(
+            f"字数超限：{js_len} 字（上限 {max_chars}，JS UTF-16 码元；post_kind={post_kind}）"
+        )
     if not text:
         if not any("正文为空" in e for e in errors):
             errors.append("正文为空")
+    if post_kind == "long" and js_len > POST_MAX_CHARS:
+        warnings.append(
+            f"长文试验帖 {js_len} 字超过短帖发布器上限 {POST_MAX_CHARS} 字：orbit post 仅支持短帖，"
+            "自动发布会拦截；请人工用 orbit article 发布或保留 ready 供审阅"
+        )
 
     # 3) 风险提示句：按 format_type 校验规范常量（普通版 / 手记 B 版，含 ⚠️）
     disc_ok, disc_msg = check_disclaimer(text, _row("format_type"))
@@ -2189,15 +2731,16 @@ def run_gate(
             + ", ".join(irrelevant_cash)
             + "（禁止为凑标签挂无关的 $BTC/$ETH）"
         )
-    hash_tags = extract_hash_tags(text)
-    if len(hash_tags) > MAX_TOPIC_TAGS and not any("话题标签过多" in e for e in errors):
-        errors.append(f"话题标签过多：{len(hash_tags)} 个（最多 {MAX_TOPIC_TAGS}）：{', '.join(hash_tags)}")
-
     topic_id = str(_row("topic_id")).strip() if _row("topic_id") not in (None, "") else None
     topic_title = str(_row("topic_title")).strip() if _row("topic_title") not in (None, "") else None
     topic_title_clean = topic_title.lstrip("#").strip() if topic_title else None
-    if topic_title_clean:
-        expected_tag = f"#{topic_title_clean}"
+    expected_tag = f"#{topic_title_clean}" if topic_title_clean else None
+    # 传入登记话题标签：标题本身以 ？/！ 结尾时不被 TRAILING_TAG_PUNCT 裁掉
+    hash_tags = extract_hash_tags(text, expected_tag=expected_tag)
+    if len(hash_tags) > MAX_TOPIC_TAGS and not any("话题标签过多" in e for e in errors):
+        errors.append(f"话题标签过多：{len(hash_tags)} 个（最多 {MAX_TOPIC_TAGS}）：{', '.join(hash_tags)}")
+
+    if expected_tag:
         if expected_tag not in text:
             errors.append(f"正文未原样包含登记话题标签：{expected_tag}")
         for ht in hash_tags:
@@ -2377,6 +2920,8 @@ def run_gate(
         "infos": infos,
         "stats": {
             "chars": js_len,
+            "post_kind": post_kind,
+            "max_chars": max_chars,
             "cash_count": len(cash_tags),
             "cash_tags": cash_tags,
             "irrelevant_cash_tags": irrelevant_cash,
@@ -2395,7 +2940,14 @@ def run_gate(
                 "infos": list(lint_res.get("infos") or []),
                 "stats": stats,
             },
-            "length": {"chars": js_len, "max": POST_MAX_CHARS, "ok": js_len <= POST_MAX_CHARS},
+            "colon_labels": {
+                # orbit.cli 的原始冒号标签 error 仅保留在 lint.errors 供排查；
+                # gate 实际结论以精准二次判定 hits 为准。
+                "orbit_errors": lint_colon_errors,
+                "hits": colon_hits,
+                "ok": not colon_hits,
+            },
+            "length": {"chars": js_len, "max": max_chars, "post_kind": post_kind, "ok": js_len <= max_chars},
             "compliance": {
                 "risk_disclaimer_ok": has_risk,
                 "disclaimer_variant": disclaimer_variant,
@@ -2411,7 +2963,7 @@ def run_gate(
                 "irrelevant_cash_tags": irrelevant_cash,
                 "hash_tags": hash_tags,
                 "hash_count": len(hash_tags),
-                "expected_topic_tag": f"#{topic_title_clean}" if topic_title_clean else None,
+                "expected_topic_tag": expected_tag,
             },
             "topic": {
                 "topic_id": topic_id,
@@ -2438,6 +2990,7 @@ def run_gate(
     }
 
     report_json = _json_dumps(report)
+    marked_note_ids: List[int] = []
     try:
         if passed:
             _update_post(
@@ -2447,6 +3000,13 @@ def run_gate(
                 gate_report_json=report_json,
                 last_error=None,
             )
+            # 进入 ready 后才正式消费引用的个人观点（used / used_post_id / used_at）
+            try:
+                marked_note_ids = user_notes_mod.mark_post_notes_used(
+                    conn, pid, config=config, now=_now(config),
+                )
+            except Exception:  # noqa: BLE001
+                marked_note_ids = []
         else:
             _update_post(
                 conn, pid, config,
@@ -2478,6 +3038,9 @@ def run_gate(
             "warnings": warnings,
             "infos": infos,
             "report": report,
+            "post_kind": post_kind,
+            "max_chars": max_chars,
+            "marked_user_note_ids": marked_note_ids,
         }
 
     _record_step(
@@ -2515,6 +3078,9 @@ def _call_capture_fn(
     conn: sqlite3.Connection,
     config: Config,
     post_id: int,
+    *,
+    snapshot: Any = None,
+    market_fetcher: Any = None,
 ) -> Any:
     """兼容 (conn, config, post_id) / (conn, config, **ctx) / () 等截图回调写法。"""
     try:
@@ -2536,7 +3102,12 @@ def _call_capture_fn(
         args = []
     consumed = {p.name for p in positional[: len(args)]}
     kwargs: Dict[str, Any] = {}
-    extras = {"post_id": int(post_id), "now": _now(config)}
+    extras = {
+        "post_id": int(post_id),
+        "now": _now(config),
+        "snapshot": snapshot,
+        "market_fetcher": market_fetcher,
+    }
     for key, value in extras.items():
         if key in consumed:
             continue
@@ -2587,13 +3158,18 @@ def run_prepare(
         })
         return out
 
-    res = run_outline(conn, config, llm, post_id)
+    # 同一 prepare 会话复用同一份行情快照，消除 outline/draft/review 之间的价格漂移误杀
+    snapshot_override = _safe_market_snapshot(config, market_fetcher)
+    outline_snapshot = snapshot_override
+    res = run_outline(
+        conn, config, llm, post_id,
+        market_fetcher=market_fetcher,
+        snapshot_override=outline_snapshot,
+    )
     steps["outline"] = res
     if res.get("status") != "ok":
         return _finish("error", "outline", {"error": res.get("error") or "outline 失败"}, "prepare 在 outline 中止")
 
-    # 同一 prepare 会话复用同一份行情快照，消除 draft 与 review 之间的价格漂移误杀
-    snapshot_override = _safe_market_snapshot(config, market_fetcher)
     res = run_draft(
         conn, config, llm, post_id,
         market_fetcher=market_fetcher,
@@ -2659,7 +3235,16 @@ def run_prepare(
                 cap_callable = (
                     capture_mod.capture_for_post if capture_fn is None else capture_fn
                 )
-                cap_res = _call_capture_fn(cap_callable, conn, config, int(post_id))
+                cap_snapshot: Any = None
+                if isinstance(snapshot_override, tuple) and snapshot_override:
+                    cap_snapshot = snapshot_override[0]
+                elif isinstance(snapshot_override, dict):
+                    cap_snapshot = snapshot_override
+                cap_res = _call_capture_fn(
+                    cap_callable, conn, config, int(post_id),
+                    snapshot=cap_snapshot,
+                    market_fetcher=market_fetcher or capture_mod.default_market_fetcher,
+                )
             except Exception as e:  # noqa: BLE001
                 cap_res = {
                     "ok": False,
@@ -2715,6 +3300,8 @@ __all__ = [
     "run_draft",
     "run_review",
     "run_gate",
+    "detect_colon_labels",
+    "format_colon_label_error",
     "run_prepare",
     "STEP_PLAN",
     "STEP_OUTLINE",

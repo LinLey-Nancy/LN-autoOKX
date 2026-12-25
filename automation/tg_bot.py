@@ -23,7 +23,7 @@ from typing import Any, Callable, Dict, List, Mapping, Optional
 from . import db as dbmod
 from . import health as health_mod
 from . import prompts_loader
-from .config import Config, get_tz, now_iso, parse_datetime
+from .config import Config, get_tz, now_iso, parse_datetime, setup_file_logging
 from .notify_tg import TelegramClient, mask_token
 
 logger = logging.getLogger(__name__)
@@ -49,8 +49,12 @@ HELP_TEXT = """OKX Orbit 自动化 Bot 命令：
 /accept — 确认发送待确认的 AI 回复
 /cancel — 取消待确认的 AI 回复
 /menu — 显示底部常驻按钮菜单（状态/今日/评论/健康/暂停/恢复）
+/note <内容> — 投喂一条个人看盘观点（别名 /idea /投喂；用前结合实时行情再核验时效）
+/notes — 查看有效 / 最近已用 / 已过期的个人观点
+/delnote <id> — 删除指定个人观点
+/cards — 只读查看本地可用预测卡候选（/cards remote 可尝试匿名只读远端发现）
 新评论推送消息底部按钮：AI回复 / 忽略 / 评论（手动打字，发前需点确认按钮）
-中文快捷词：帮助 / 状态 / 健康 / 暂停 / 恢复 / 今日 / 评论
+中文快捷词：帮助 / 状态 / 健康 / 暂停 / 恢复 / 今日 / 评论 / 投喂 / 观点 / 预测卡
 直接发送普通文本：可向值守助手提问（需启用 LLM）"""
 
 CN_COMMAND_ALIASES: Dict[str, str] = {
@@ -63,6 +67,10 @@ CN_COMMAND_ALIASES: Dict[str, str] = {
     "评论": "comments",
     "菜单": "menu",
     "开始": "menu",
+    "投喂": "note",
+    "观点": "notes",
+    "笔记": "notes",
+    "预测卡": "cards",
 }
 
 PENDING_REPLY_KEY = "tg_pending_reply"
@@ -317,7 +325,7 @@ _STATUS_LABEL: Dict[str, str] = {
     "drafted": "已出初稿", "reviewed": "已审稿", "ready": "待发布",
     "publishing": "发布中", "published": "已发布", "skipped": "已跳过", "failed": "失败",
 }
-_HEALTH_EMOJI: Dict[str, str] = {"ok": "✅", "warn": "⚠️", "error": "❌", "skipped": "⏭️"}
+_HEALTH_EMOJI: Dict[str, str] = {"ok": "✅", "warn": "⚠️", "error": "❌", "skipped": "⏭️", "info": "ℹ️"}
 _HEALTH_OVERALL_LABEL: Dict[str, str] = {"ok": "正常", "warn": "有提醒", "error": "有异常"}
 # 状态摘要里固定展示的健康检查项（按此顺序）；其余检查项只在异常时展示
 _KEY_HEALTH_CHECKS: tuple = ("proxy_api", "chrome_cdp", "orbit_login", "recent_posts")
@@ -368,10 +376,14 @@ def _describe_health_check(item: Any) -> str:
         return _clip(detail, 90) or "有提醒"
 
     if name == "chrome_cdp":
+        if raw.get("on_demand") or "按需" in detail:
+            return "没在运行（按需启动，属正常；截图/发布前会自动拉起）"
         if st == "ok":
             return "已连接，正在运行"
         if st == "skipped":
             return "本次未检查"
+        if st == "info":
+            return "没在运行（按需启动，属正常；截图/发布前会自动拉起）"
         return "没在运行，连不上（CDP 不可达）"
 
     if name == "orbit_login":
@@ -410,7 +422,9 @@ def _chrome_start_needed(checks: Any) -> bool:
     """是否需要给「启动 Chrome」按钮：自动化 Chrome 没开 / 因此查不了登录态。"""
     for item in checks or []:
         check = _health_check_as_dict(item)
-        if check["name"] == "chrome_cdp" and check["status"] in ("warn", "error"):
+        if check["name"] == "chrome_cdp" and (
+            check["status"] in ("warn", "error", "info") or check["raw"].get("on_demand")
+        ):
             return True
         if check["name"] == "orbit_login":
             if check["raw"].get("chrome_unavailable") or "Agent Chrome 未启动" in check["detail"]:
@@ -1427,6 +1441,142 @@ def _handle_callback_query(
 
 
 # ---------------------------------------------------------------------------
+# 个人观点投喂 / 预测卡只读查看
+# ---------------------------------------------------------------------------
+
+def _fmt_note_anchor_price(value: Any) -> str:
+    try:
+        v = float(value)
+    except (TypeError, ValueError):
+        return str(value)
+    if abs(v - round(v)) < 1e-9:
+        return str(int(round(v)))
+    return f"{v:.10g}"
+
+
+def _note_anchors_text(note: Mapping[str, Any]) -> str:
+    parts: List[str] = []
+    for a in note.get("price_anchors") or []:
+        if not isinstance(a, Mapping):
+            continue
+        parts.append(f"{a.get('symbol') or '?'} {_fmt_note_anchor_price(a.get('price'))}")
+    return "、".join(parts) or "无"
+
+
+def _handle_note_command(conn: sqlite3.Connection, config: Config, args_text: str) -> str:
+    text = str(args_text or "").strip()
+    if not text:
+        return (
+            "用法：/note <你的看盘观点>（别名 /idea、/投喂）\n"
+            "例：/note BTC 48000 先看站稳，今天不追\n"
+            "也可以用「/note 今晚 21:00 费率转负，先看反弹」。"
+        )
+    from . import user_notes as user_notes_mod
+    try:
+        note = user_notes_mod.add_note(
+            conn, text, source="telegram", config=config,
+            now=datetime.now(get_tz(getattr(config, "tz", None))),
+        )
+    except ValueError as e:
+        return f"录入失败：{e}"
+    except Exception as e:  # noqa: BLE001
+        return f"录入失败：{_safe_error(e, config)}"
+    tz_name = getattr(config, "tz", None)
+    lines = [
+        f"✅ 已记录个人观点 #{note.get('id')}",
+        f"类别：{note.get('scope_label') or note.get('scope')}（{note.get('scope')}）"
+        f"｜预计有效 {float(note.get('ttl_hours') or 0):.1f} 小时",
+        "标的：" + (", ".join(note.get("symbols") or []) or "未识别"),
+        "点位锚点：" + _note_anchors_text(note),
+        f"预计到期：{_fmt_full_time(note.get('expires_at'), tz_name)}",
+        "说明：用前会结合实时行情再核验时效（价格偏离过大、过期或被判定失效会自动停用，不会写进成稿）。",
+        f"原文：{_clip(note.get('text'), 120)}",
+    ]
+    return "\n".join(lines)
+
+
+def _build_notes_reply(conn: sqlite3.Connection, config: Config) -> str:
+    from . import user_notes as user_notes_mod
+    tz_name = getattr(config, "tz", None)
+    try:
+        user_notes_mod.expire_due_notes(
+            conn, config=config, now=datetime.now(get_tz(tz_name)),
+        )
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        active = user_notes_mod.list_notes(conn, status="active", limit=100)
+        used = user_notes_mod.list_notes(conn, status="used", limit=20)
+        expired = user_notes_mod.list_notes(conn, status="expired", limit=20)
+    except Exception as e:  # noqa: BLE001
+        return f"读取个人观点失败：{_safe_error(e, config)}"
+    lines: List[str] = [
+        f"📝 个人观点（有效 {len(active)} / 最近已用 {len(used)} / 已过期 {len(expired)}）",
+        "━━━━━━━━━━━━",
+    ]
+    if active:
+        lines.append("✅ 有效：")
+        for n in active[:8]:
+            syms = ",".join(n.get("symbols") or []) or "-"
+            anchors = _note_anchors_text(n)
+            exp = str(n.get("expires_at") or "")[:16].replace("T", " ")
+            lines.append(
+                f"#{n.get('id')} [{n.get('scope')}|{syms}] 到期 {exp}"
+                + (f"｜点位 {anchors}" if anchors != "无" else "")
+            )
+            lines.append(f"   {_clip(n.get('text'), 44)}")
+        if len(active) > 8:
+            lines.append(f"   …另有 {len(active) - 8} 条有效观点")
+    else:
+        lines.append("✅ 有效：无")
+    if used:
+        lines.append("🗂 最近已用：")
+        for n in used[:5]:
+            lines.append(
+                f"#{n.get('id')} [{n.get('scope')}] 用于帖子 #{n.get('used_post_id') or '-'}"
+                f"：{_clip(n.get('text'), 36)}"
+            )
+    if expired:
+        lines.append("⌛ 已过期：")
+        for n in expired[:5]:
+            reason = _clip(n.get("last_check_note") or "已过期", 40)
+            lines.append(f"#{n.get('id')} [{n.get('scope')}] {reason}：{_clip(n.get('text'), 28)}")
+    lines.append("操作：/note <内容> 投喂 · /delnote <id> 删除 · /cards 查看预测卡")
+    return "\n".join(lines)
+
+
+def _handle_delnote_command(conn: sqlite3.Connection, config: Config, args_text: str) -> str:
+    raw = str(args_text or "").strip().split()
+    if not raw:
+        return "用法：/delnote <id>（先发 /notes 查看 id）"
+    try:
+        nid = int(raw[0].lstrip("#"))
+    except (TypeError, ValueError):
+        return f"观点 ID 无效：{_clip(raw[0], 30)}"
+    from . import user_notes as user_notes_mod
+    existing = user_notes_mod.get_note(conn, nid)
+    if existing is None or str(existing.get("status") or "") == "deleted":
+        return f"未找到观点 #{nid}（可能已删除）。"
+    ok = user_notes_mod.delete_note(
+        conn, nid, config=config, now=datetime.now(get_tz(getattr(config, "tz", None))),
+    )
+    if not ok:
+        return f"删除观点 #{nid} 失败（可能已删除）。"
+    return f"已删除个人观点 #{nid}（不再参与选稿）。"
+
+
+def _build_cards_reply(config: Config, args_text: str = "") -> str:
+    from . import predictions as predictions_mod
+    arg = str(args_text or "").strip().lower()
+    include_remote = arg in ("remote", "远程") or "remote" in arg or "远程" in arg
+    try:
+        listing = predictions_mod.list_available_cards(config, include_remote=include_remote)
+    except Exception as e:  # noqa: BLE001
+        return f"读取预测卡失败：{_safe_error(e, config)}"
+    return predictions_mod.format_cards_text(listing)
+
+
+# ---------------------------------------------------------------------------
 # 消息路由
 # ---------------------------------------------------------------------------
 
@@ -1457,6 +1607,9 @@ def _route_message(
         cmd = CN_COMMAND_ALIASES.get(cmd, cmd)
     else:
         return _answer_free_text(conn, config, raw, llm)
+
+    if cmd in ("idea", "投喂"):
+        cmd = "note"
 
     # 任何斜杠命令都清掉「等待手动评论输入」状态，避免误把下一条普通文本当回复
     _set_manual_target(conn, None)
@@ -1530,6 +1683,18 @@ def _route_message(
 
         if cmd == "comments":
             return _build_comments_reply(conn)
+
+        if cmd == "note":
+            return _handle_note_command(conn, config, args_text)
+
+        if cmd == "notes":
+            return _build_notes_reply(conn, config)
+
+        if cmd == "delnote":
+            return _handle_delnote_command(conn, config, args_text)
+
+        if cmd == "cards":
+            return _build_cards_reply(config, args_text)
 
         if cmd == "ignore":
             if not args_text:
@@ -1814,6 +1979,14 @@ def run_forever(
 ) -> int:
     """独立常驻模式：长轮询 Telegram 更新并处理。返回进程退出码。"""
     _lower_process_priority()
+    try:
+        setup_file_logging(config, "automation")
+    except Exception:  # noqa: BLE001
+        pass
+    logger.info(
+        "tg-bot run_forever 启动：poll_timeout=%ss",
+        getattr(config, "tg_poll_timeout_sec", 25),
+    )
     lock_fh = _try_acquire_bot_lock(getattr(config, "db_path", ""))
     if lock_fh is None:
         print("[tg-bot] 已有另一个常驻 tg-bot 在运行，本次启动退出（避免重复轮询冲突）")
@@ -1841,14 +2014,17 @@ def run_forever(
                     return 1
                 if status == "error":
                     print(f"[tg-bot] 拉取失败：{res.get('error')}")
+                    logger.warning("tg-bot 拉取失败：%s", res.get("error"))
                     time.sleep(max(0.0, float(sleep_sec)))
             except KeyboardInterrupt:
                 raise
             except Exception as e:  # noqa: BLE001
                 print(f"[tg-bot] 运行异常：{_safe_error(e, config)}")
+                logger.warning("tg-bot 运行异常：%s", _safe_error(e, config))
                 time.sleep(max(0.0, float(sleep_sec)))
     except KeyboardInterrupt:
         print("[tg-bot] 已停止")
+        logger.info("tg-bot run_forever 已停止（Ctrl+C）")
     finally:
         try:
             conn.close()

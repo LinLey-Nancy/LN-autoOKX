@@ -81,6 +81,63 @@ HOOK_MAX_LEN = 30
 DEFAULT_RECENT_LIMIT = 10
 DIGEST_MEMO_TTL_HOURS = 36
 
+# 低频系列栏目（单一真相）：风控笔记适度使用；周数据复盘每周最多 1 次
+COLUMN_TAG_RISK_NOTE = "【LinLey 风控笔记】"
+COLUMN_TAG_WEEKLY_REVIEW = "【周数据复盘】"
+LOW_FREQ_COLUMNS: Dict[str, Dict[str, Any]] = {
+    COLUMN_TAG_RISK_NOTE: {
+        "max_per_week": 7,
+        "daily_max_ratio": 1.0 / 3.0,
+        "daily_max_abs": 3,
+        "desc": "【LinLey 风控笔记】适度使用：单日最多约 1/3 且 ≤3 篇，一周最多 7 篇",
+    },
+    COLUMN_TAG_WEEKLY_REVIEW: {
+        "max_per_week": 1,
+        "daily_max_ratio": 1.0,
+        "daily_max_abs": 1,
+        "desc": "【周数据复盘】低频固定栏目：每周最多 1 次，仅用于高信息量周度数据复盘",
+    },
+}
+
+# 扩展资产别名（主资产识别 / 标签相关性 / 个人观点点位锚点共用）
+# 顺序即同分时的稳定优先级（先加密主流，再跨市场）
+ASSET_ALIASES: Dict[str, Tuple[str, ...]] = {
+    "BTC": (r"(?<![A-Za-z])BTC(?![A-Za-z])", r"(?<![A-Za-z])BITCOIN(?![A-Za-z])", "比特币", "大饼"),
+    "ETH": (r"(?<![A-Za-z])ETH(?![A-Za-z])", r"(?<![A-Za-z])ETHER(?:EUM)?(?![A-Za-z])", "以太坊", "以太币", "以太"),
+    "SOL": (r"(?<![A-Za-z])SOL(?![A-Za-z])", "索拉纳"),
+    "BNB": (r"(?<![A-Za-z])BNB(?![A-Za-z])", "币安币"),
+    "XRP": (r"(?<![A-Za-z])XRP(?![A-Za-z])", "瑞波"),
+    "DOGE": (r"(?<![A-Za-z])DOGE(?![A-Za-z])", "狗狗币"),
+    "USDT": (r"(?<![A-Za-z])USDT(?![A-Za-z])", "泰达币"),
+    "USDC": (r"(?<![A-Za-z])USDC(?![A-Za-z])",),
+    "SPX": (
+        r"(?<![A-Za-z])(?:SPX|SPX500|S&P\s?500|DOW)(?![A-Za-z])",
+        "标普", "美股", "道指", "道琼斯", "华尔街",
+    ),
+    "NDX": (r"(?<![A-Za-z])(?:NDX|NASDAQ)(?![A-Za-z])", "纳指", "纳斯达克"),
+    "GOLD": (r"(?<![A-Za-z])(?:XAU|XAUUSD|GOLD)(?![A-Za-z])", "黄金", "金价"),
+    "OIL": (r"(?<![A-Za-z])(?:WTI|BRENT|UKOIL|OIL|Crude)(?![A-Za-z])", "原油", "油价", "布伦特"),
+    "DXY": (r"(?<![A-Za-z])DXY(?![A-Za-z])", "美元指数"),
+    "US10Y": (
+        r"(?<![A-Za-z0-9])(?:US10Y|10Y)(?![A-Za-z0-9])",
+        "10年期美债", "十年期美债", "10年美债", "美债收益率",
+    ),
+}
+
+# 自动题材标签（素材采集 / 规则校验共用）
+TOPIC_TAG_PATTERNS: Dict[str, str] = {
+    "宏观": r"宏观|CPI|PPI|PCE|非农|美联储|FOMC|议息|加息|降息|利率决议|通胀|GDP|财政部|关税|央行|经济数据|缩表",
+    "美股": r"美股|标普|纳指|纳斯达克|道指|道琼斯|SPX|NDX|华尔街|财报",
+    "黄金": r"黄金|金价|XAU|GOLD",
+    "原油": r"原油|油价|WTI|Brent|布伦特|OPEC|欧佩克",
+    "ETF": r"ETF|现货ETF|期货ETF|灰度|贝莱德|IBIT|FBTC",
+    "期权": r"期权|options?|Deribit|未平仓|最大痛点|Put/Call|交割|行权",
+    "链上": r"链上|on-chain|巨鲸|交易所净流入|矿工|算力|哈希率|质押|解锁|地址数|TVL|鲸鱼",
+    "监管": r"监管|SEC|CFTC|证监会|法案|诉讼|罚款|牌照|合规|审查|调查|起诉|执法",
+    "AI": r"(?<![A-Za-z])AI(?![A-Za-z])|人工智能|大模型|英伟达|NVIDIA|算力|芯片|模型|OpenAI|机器人",
+    "稳定币": r"稳定币|stablecoin|USDT|USDC|Tether|Circle",
+}
+
 TRAILING_TAG_PUNCT = "，。！？；：、,!?;:）】」”\"'）"
 
 # ---------------------------------------------------------------------------
@@ -88,7 +145,7 @@ TRAILING_TAG_PUNCT = "，。！？；：、,!?;:）】」”\"'）"
 # ---------------------------------------------------------------------------
 
 BUILTIN_CORE_RULES: List[str] = [
-    "短帖正文 ≤500 字（JS UTF-16 码元），$币种 ≤3、#话题 ≤1，$ 与 # 标签必须原样出现在正文里。",
+    "短帖正文 ≤500 字（JS UTF-16 码元；长文试验 post_kind=long 上限 1200 字），$币种 ≤3、#话题 ≤1，$ 与 # 标签必须原样出现在正文里。",
     "结尾必须有风险提示句（含 ⚠️）：普通帖「⚠️ 个人观点，不构成投资建议，盈亏自负。」；手记 B 用「⚠️ 以上为个人交易记录与感悟，不构成投资建议，盈亏自负。」。",
     "$币种只在正文真的讲到该资产时才挂，禁止为凑标签挂无关的 $BTC/$ETH；#话题必须贴合正文，不贴合宁可留空；避开常驻话题 123/157。",
     "同一话题本账号累计 1–2 篇就换；不挂无关话题；正文里的话题标签用平台中文标题并原样出现。",
@@ -105,6 +162,11 @@ BUILTIN_CORE_RULES: List[str] = [
     "爆料/吃瓜：核实不了不发；彻底打码、不写 @/链接/账号名；问事不问人、不猜动机；结算前最后 24 小时（周日 00:00–23:59 UTC+8）不发。",
     "跨市场题材（美股/黄金/油价/宏观）必须落回 BTC/ETH 或加密市场的影响，别写成泛财经帖；选题尽量说清「热搜词 → 事件 → 对加密的影响」三环。",
     "首句/标题 ≤30 字给判断或反差数字；配图若加就 2 张互补（行情图 + 新闻/数据/话题页）；栏目名【LinLey 风控笔记】只挂部分篇目（约 1/3，不篇篇挂）。",
+    "低频栏目：【周数据复盘】每周最多 1 次；【LinLey 风控笔记】适度使用（单日约 1/3 且 ≤3 篇）。",
+    "用户个人观点（user_notes_block）是用户本人真实看盘原话，落稿只能理顺表达、核对最新客观数字，严禁歪曲立场或编造没说过的新持仓/经历；public_data_angle 只写公开可核验数据，二者不要混写。",
+    "读者提问种子（comment_seeds_block）每天最多酌情吸纳 0–1 条作选题，topic_source 标「读者提问」；不泄露账号/联系方式/@，不编造没发生过的评论。",
+    "长文试验 post_kind=long 默认不用：每周最多 1 篇，仅限高信息量复盘/专题/清单（≤1200 字）；其余一律 short（≤500 字）。",
+    "跨市场（美股/黄金/原油/宏观）资产用对应别名与 topic_source，不硬凑 $BTC/$ETH；$币种只在正文真的讲到该资产时才挂。",
 ]
 
 # ---------------------------------------------------------------------------
@@ -118,8 +180,12 @@ _PLAN_RULES: List[str] = [
     "内容类型掺着来：避开最近 10 篇的题材、钩子、格式和时间点，不连续 3 篇同一类型；有重大冲击内容才优先，平时盘面与其他格式交替。",
     "结尾：提问可选；最近 2 条都以问句收尾才用陈述，最近 2 条都以陈述收尾才考虑问句；一问一陈时按内容自然选，不强制交替。",
     "配图：has_images 不要连续 3 篇相同（有时加图、有时不加）；要有图就计划 2 张互补（行情图 + 新闻/数据/话题页）。",
-    "栏目名 column_tag 可选、适度使用（如【LinLey 风控笔记】），只在部分盘面/复盘/随机 3–4 篇挂，不要篇篇都挂。",
-    "public_data_angle 只写公开数据/新闻/指标的切入点（可核验），禁止编造个人看盘时间、持仓、盈亏等一手细节；没有写空字符串。",
+    "栏目名 column_tag 可选、适度使用（如【LinLey 风控笔记】），只在部分盘面/复盘/随机 3–4 篇挂，不要篇篇都挂；【周数据复盘】每周最多 1 次（高信息量周度数据复盘才用）。",
+    "public_data_angle 只写公开数据/新闻/指标的切入点（可核验），**禁止编造个人看盘时间、持仓、盈亏等一手细节**；没有写空字符串。user_notes_block 是用户本人真实看盘原话（落稿前会再核验时效），二者不要混写。",
+    "读者提问：每天最多酌情吸纳 0–1 条有讨论价值的读者评论种子（comment_seeds_block）作选题，topic_source 写「读者提问」，summary 写清读者问题与加密落点；不泄露账号/@/联系方式，不编造没发生过的评论；也可在 summary 自然关联原帖。",
+    "篇幅 post_kind：默认 short；每周最多 1 篇 long 试验（只用于高信息量复盘/专题/清单，≤1200 字），其余全填 short；不确定填 short。",
+    "资产与标签：黄金/原油/美股/宏观帖用对应资产别名与 topic_source（如事件/数据/热点），不硬凑 $BTC/$ETH；$币种只在正文真的讲到该资产时才挂。",
+    "预测卡：prediction_cards_block 仅列本地可用只读候选，只有与本条选题高度匹配时才填 prediction_event_id，不确定就留空字符串（禁止硬凑）。",
     "合规底线：不写引流/诱导互动词，不写祈使句荐单/目标收益，不编造数据与经历；自动化不主动排爆料/吃瓜/争议帖，周日结算前 24h 窗口禁止此类选题。",
     "风险提示句口径不变：普通帖「⚠️ 个人观点，不构成投资建议，盈亏自负。」；手记 B「⚠️ 以上为个人交易记录与感悟，不构成投资建议，盈亏自负。」（含 ⚠️，由写稿阶段落地）。",
 ]
@@ -130,6 +196,8 @@ _OUTLINE_RULES: List[str] = [
     "人设与落点：以 BTC/ETH 交易者视角写；美股/黄金/油价/宏观等跨市场题材必须落回 BTC/ETH 或加密市场影响。",
     "结构：像真人交易者在社区随手发帖，不要论文式「剧本一/维度一/首先其次」；预留「我的判断 + 失效条件」自然段落，盘面类留现价/关键位/计划+止损位置。",
     "去 AI 味：不写冒号标签小标题、不用问答体/Q&A/自问自答、不用对仗排比和套话；长短段错落。",
+    "用户个人观点：若给了 user_notes_block（用户本人真实看盘原话），骨架必须保留其立场、方向和关键条件；不许歪曲立场或编造没说过的新持仓/经历。",
+    "篇幅：短文按 ≤500 字规划节奏；长文试验（post_kind=long）按 ≤1200 字安排 3–5 个自然段，仍禁用冒号小标题/问答体。",
     "结尾：按元信息（问句/陈述）自然收住，不硬造金句；最近 2 条都以问句收尾才改用陈述。",
     "轮换：最近 2 条不重复同一子模板/格式家族，最近 3 条至少覆盖 2 个家族。",
     "合规：不写引流/诱导/联系方式/祈使句荐单/目标收益/红线词；不编造持仓与经历。",
@@ -140,6 +208,9 @@ _DRAFT_RULES: List[str] = [
     "开头：首句 ≤30 字给判断、反差数字或具体冲突，像真人第一句话；避开最近 10 篇的钩子。",
     "正文：第一人称、具体时间与价位、句子长短不齐、段落长短不齐；每条至少 1 个新数据/新事实；有明确个人判断和失效条件（「如果…就…」「破了…就作废」）。",
     "真实：不编造数字、收益、持仓、经历；没有真实素材就写公开数据 + 判断；空仓可写可不写（写了要带止损）。",
+    "用户个人观点：user_notes_block 是用户本人真实看盘原话，已通过时效核验；只允许理顺表达、核对最新客观数字，严禁歪曲立场或编造没说过的新持仓/经历；public_data_angle 只是公开数据切入点，不要写成用户个人原话。",
+    "读者提问：若本篇选题来源是「读者提问」，可自然承接（如「上回有人问……」），但不编造没发生过的评论、不挂 @、不泄露账号或联系方式；不写「评论区都在问」这类无依据的泛化。",
+    "篇幅：短帖 ≤500 字（JS UTF-16）；长文试验（post_kind=long）≤1200 字，段落更完整但依然禁用冒号小标题/问答体、少列表。",
     "标点与排版：不用冒号标签小标题（「我的看法：」「说人话：」「结论：」）、不用问答体/Q&A/自问自答；少列表少 emoji；不用对仗排比、生造词和套话（综合来看/值得注意的是/总体而言等）。",
     "不要固定口语模板：不要每篇都套同一组口语过渡词，也不要每条都用「你们……吗？」反问收尾。",
     "正向写法对照：❌「综合来看，当前市场多空博弈加剧，建议关注关键位。」 → ✅「今晚 21:00 费率还是正的，我先看 46,150 守不守得住，跌破就继续等。」",
@@ -154,7 +225,7 @@ _DRAFT_RULES: List[str] = [
 ]
 
 _REVIEW_RULES: List[str] = [
-    "硬项（error 级才会 pass=false）：事实/数字一致性（有快照的按 ±0.3% 或四舍五入容差；无快照标的只查内部一致性，无法核对记 warn 不记 error）、合规红线、引流/诱导互动、祈使句荐单/目标收益、$币种相关性、话题相关性与原样标题、风险提示句变体、结尾类型、字数 ≤500、标签数量。",
+    "硬项（error 级才会 pass=false）：事实/数字一致性（有快照的按 ±0.3% 或四舍五入容差；无快照标的只查内部一致性，无法核对记 warn 不记 error）、合规红线、引流/诱导互动、祈使句荐单/目标收益、$币种相关性、话题相关性与原样标题、风险提示句变体、结尾类型、字数（短帖 ≤500 / 长文 ≤1200，按元信息篇幅）、标签数量、用户个人观点保真（有 user_notes 时不得歪曲立场或编造新持仓/经历）。",
     "软项（只记 warn、不单独导致 pass=false）：自然度/去 AI 味、结构新鲜度、首句 ≤30 字钩子吸引力、轻微风格建议；除非同一问题严重到影响合规或可读性。",
     "风险提示句：普通帖必须是「⚠️ 个人观点，不构成投资建议，盈亏自负。」；手记 B 必须是「⚠️ 以上为个人交易记录与感悟，不构成投资建议，盈亏自负。」（含 ⚠️）。",
     "结尾检查：结尾类型指风险提示句之前的最后一句正文；最近 2 条都以问句收尾时，这一条不应再以问号结尾（一问一陈时不强制交替）。",
@@ -172,7 +243,8 @@ _REWRITE_RULES: List[str] = [
     "标签与结尾：$币种只在正文讲到该资产时才挂；#话题 ≤1 且与登记话题原样一致；结尾类型指风险提示句之前的最后一句正文。",
     "风险提示句按给定 disclaimer_hint 保持原变体（普通版或手记 B 版，含 ⚠️），不要覆盖成另一版。",
     "事实数字以行情快照/素材为准；不编造数字、持仓、经历；相对时间词以目标发布日为准。",
-    "正文 ≤500 字（JS UTF-16），$币种 ≤3，只输出完整正文，不要解释。",
+    "有 user_notes_block（用户原话）时必须保留原立场与判断，只理顺表达、核对最新客观数字，不编造没说过的新持仓/经历。",
+    "短帖正文 ≤500 字、长文试验（post_kind=long）≤1200 字（JS UTF-16，按元信息篇幅），$币种 ≤3，只输出完整正文，不要解释。",
 ]
 
 _STAGE_RULE_SETS: Dict[str, List[str]] = {
@@ -401,6 +473,15 @@ _CASH_TAG_ALIASES: Dict[str, Tuple[str, ...]] = {
     "DOGE": (r"(?<![A-Za-z])DOGE(?![A-Za-z])", "狗狗币"),
     "USDT": (r"(?<![A-Za-z])USDT(?![A-Za-z])", "泰达币"),
     "USDC": (r"(?<![A-Za-z])USDC(?![A-Za-z])",),
+    # 扩展跨市场资产别名：写黄金/美股/原油时 $ 标签也能正确判定相关性，不硬凑 $BTC
+    "SPX": (r"(?<![A-Za-z])(?:SPX|SPX500|S&P\s?500)(?![A-Za-z])", "标普", "美股", "道指", "道琼斯"),
+    "NDX": (r"(?<![A-Za-z])(?:NDX|NASDAQ)(?![A-Za-z])", "纳指", "纳斯达克"),
+    "GOLD": (r"(?<![A-Za-z])(?:XAU|XAUUSD|GOLD)(?![A-Za-z])", "黄金", "金价"),
+    "XAU": (r"(?<![A-Za-z])(?:XAU|XAUUSD)(?![A-Za-z])", "黄金", "金价"),
+    "OIL": (r"(?<![A-Za-z])(?:OIL|WTI|BRENT|UKOIL|Crude)(?![A-Za-z])", "原油", "油价", "布伦特"),
+    "WTI": (r"(?<![A-Za-z])(?:WTI|Crude)(?![A-Za-z])", "原油", "油价"),
+    "DXY": (r"(?<![A-Za-z])DXY(?![A-Za-z])", "美元指数"),
+    "US10Y": (r"(?<![A-Za-z0-9])(?:US10Y|10Y)(?![A-Za-z0-9])", "10年期美债", "十年期美债", "美债收益率"),
 }
 
 
@@ -581,12 +662,29 @@ def extract_cash_tags(text: Any) -> List[str]:
     return list(dict.fromkeys(re.findall(r"\$[A-Za-z][A-Za-z0-9]{1,11}", str(text or ""))))
 
 
-def extract_hash_tags(text: Any) -> List[str]:
-    """提取 #话题 标签并剥离紧跟的常见中英文标点（去重保序）。"""
+def extract_hash_tags(text: Any, expected_tag: Optional[str] = None) -> List[str]:
+    """提取 #话题 标签并剥离紧跟的常见中英文标点（去重保序）。
+
+    expected_tag：登记的话题标签（原样，可能自带尾部 ？/！ 等标点）。
+    - 传入时：正文里原样命中的登记标签不再被裁掉自带标点，只剥离紧跟其后的多余标点；
+    - 其他标签照旧按 TRAILING_TAG_PUNCT 剥离。
+    这样登记标题以「？」「！」结尾时（如「#美股资产年终复盘：2027第一波行情花落谁家？」）
+    不会因为剥离尾部标点而被误判成“话题标签不一致”。
+    """
     raw = re.findall(r"#[^\s#]+", str(text or ""))
+    exp = str(expected_tag or "").strip()
     out: List[str] = []
     for tag in raw:
-        cleaned = tag.rstrip(TRAILING_TAG_PUNCT).strip()
+        cleaned = tag
+        if exp and tag.startswith(exp):
+            rest = tag[len(exp):]
+            # 紧跟登记标签的只有标点（如「？。」）：保留登记标签原样，去掉多余尾巴
+            if all(ch in TRAILING_TAG_PUNCT for ch in rest):
+                cleaned = exp
+            else:
+                cleaned = tag.rstrip(TRAILING_TAG_PUNCT).strip()
+        else:
+            cleaned = tag.rstrip(TRAILING_TAG_PUNCT).strip()
         if cleaned and cleaned not in out:
             out.append(cleaned)
     return out
@@ -1062,6 +1160,152 @@ def format_recent_context_for_prompt(ctx: Dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+def _alias_matches(alias: str, text: str) -> bool:
+    if alias.startswith("(?<") or "\\" in alias:
+        return bool(re.search(alias, text, re.I))
+    return alias in text
+
+
+def extract_asset_symbols(text: Any) -> List[str]:
+    """按扩展资产别名提取文本涉及的资产代码（去重保序：加密主流 → 跨市场）。"""
+    s = str(text or "")
+    if not s.strip():
+        return []
+    out: List[str] = []
+    for symbol, aliases in ASSET_ALIASES.items():
+        if any(_alias_matches(a, s) for a in aliases):
+            out.append(symbol)
+    return out
+
+
+def _count_alias_hits(symbol: str, text: str) -> int:
+    total = 0
+    for alias in ASSET_ALIASES.get(symbol, ()):
+        if alias.startswith("(?<") or "\\" in alias:
+            total += len(re.findall(alias, text, re.I))
+        elif alias in text:
+            total += text.count(alias)
+    return total
+
+
+def detect_primary_asset(text: Any, hook: Optional[str] = None) -> Optional[str]:
+    """判断正文主资产（BTC/ETH/SPX/NDX/GOLD/OIL/DXY/US10Y 等）；无明显资产返回 None。
+
+    计分：正文出现次数 + 首句钩子权重 ×2；同分按 ASSET_ALIASES 声明顺序稳定取舍。
+    """
+    raw = str(text or "")
+    body = strip_tail_tags_and_disclaimer(raw) if raw.strip() else ""
+    if not body.strip():
+        body = raw
+    hook_text = hook if hook is not None else extract_hook(body, HOOK_MAX_LEN)
+    best: Optional[str] = None
+    best_score = 0
+    for symbol in ASSET_ALIASES.keys():
+        score = _count_alias_hits(symbol, body) + 2 * _count_alias_hits(symbol, str(hook_text or ""))
+        if score > best_score:
+            best_score = score
+            best = symbol
+    return best
+
+
+def extract_topic_tags(text: Any) -> List[str]:
+    """按规则提取题材标签（宏观/美股/黄金/原油/ETF/期权/链上/监管/AI/稳定币）。"""
+    s = str(text or "")
+    if not s.strip():
+        return []
+    out: List[str] = []
+    for tag, pattern in TOPIC_TAG_PATTERNS.items():
+        if re.search(pattern, s, re.I):
+            out.append(tag)
+    return out
+
+
+def normalize_column_tag(raw: Any) -> Optional[str]:
+    """把栏目名归一化为低频栏目白名单；无法识别返回 None。"""
+    s = str(raw or "").strip()
+    if not s:
+        return None
+    if "LinLey" in s or "linley" in s.lower() or "风控笔记" in s:
+        return COLUMN_TAG_RISK_NOTE
+    if "周数据复盘" in s or ("周" in s and "数据复盘" in s) or "周度数据复盘" in s:
+        return COLUMN_TAG_WEEKLY_REVIEW
+    return None
+
+
+def column_tag_weekly_limit(column_tag: Any) -> Optional[int]:
+    """返回低频栏目的每周上限；未登记栏目返回 None。"""
+    key = normalize_column_tag(column_tag)
+    if not key:
+        return None
+    cfg = LOW_FREQ_COLUMNS.get(key) or {}
+    try:
+        return int(cfg.get("max_per_week"))
+    except (TypeError, ValueError):
+        return None
+
+
+def count_column_tag_usage(
+    conn: sqlite3.Connection,
+    column_tag: Any,
+    *,
+    days: int = 7,
+    ref_date: Any = None,
+    statuses: Optional[Tuple[str, ...]] = None,
+) -> int:
+    """统计某栏目名在参考日期前 days 天窗口内的已计划/已发布次数。"""
+    tag = normalize_column_tag(column_tag) or str(column_tag or "").strip()
+    if not tag:
+        return 0
+    try:
+        days_int = max(1, int(days))
+    except (TypeError, ValueError):
+        days_int = 7
+    ref_dt = parse_datetime(ref_date) if ref_date not in (None, "") else None
+    if ref_dt is None:
+        try:
+            ref_dt = datetime.now(get_tz())
+        except Exception:  # noqa: BLE001
+            ref_dt = datetime.now()
+    try:
+        ref_day = ref_dt.date()
+    except Exception:  # noqa: BLE001
+        ref_day = None
+    if ref_day is None:
+        return 0
+    start_day = ref_day - timedelta(days=days_int)
+    use_statuses = statuses or TOPIC_USAGE_STATUSES
+    marks = ",".join("?" for _ in use_statuses)
+    try:
+        rows = conn.execute(
+            f"SELECT post_date, actual_at, target_at, created_at, column_tag "
+            f"FROM posts WHERE status IN ({marks})",
+            tuple(use_statuses),
+        ).fetchall()
+    except Exception:  # noqa: BLE001
+        return 0
+    count = 0
+    for row in rows:
+        row_tag = normalize_column_tag(row["column_tag"]) or str(row["column_tag"] or "").strip()
+        if row_tag != tag:
+            continue
+        raw_date = None
+        for key in ("post_date", "actual_at", "target_at", "created_at"):
+            val = row[key] if key in row.keys() else None
+            if val:
+                raw_date = val
+                break
+        dt = parse_datetime(raw_date) if raw_date else None
+        try:
+            day = dt.astimezone(ref_dt.tzinfo).date() if dt is not None and ref_dt.tzinfo else (dt.date() if dt is not None else None)
+        except Exception:  # noqa: BLE001
+            day = dt.date() if dt is not None else None
+        if day is None:
+            continue
+        if start_day < day <= ref_day:
+            count += 1
+    return count
+
+
 __all__ = [
     "BUILTIN_CORE_RULES",
     "DISCLAIMER_STANDARD",
@@ -1073,6 +1317,17 @@ __all__ = [
     "AI_FLAVOR_TERMS",
     "DEFAULT_RECENT_LIMIT",
     "HOOK_MAX_LEN",
+    "COLUMN_TAG_RISK_NOTE",
+    "COLUMN_TAG_WEEKLY_REVIEW",
+    "LOW_FREQ_COLUMNS",
+    "ASSET_ALIASES",
+    "TOPIC_TAG_PATTERNS",
+    "extract_asset_symbols",
+    "detect_primary_asset",
+    "extract_topic_tags",
+    "normalize_column_tag",
+    "column_tag_weekly_limit",
+    "count_column_tag_usage",
     "load_writing_guidelines",
     "get_recent_context",
     "get_topic_usage",

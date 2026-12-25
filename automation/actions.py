@@ -666,6 +666,22 @@ def update_post_action(
     params.append(pid)
     conn.execute(f"UPDATE posts SET {', '.join(sets)} WHERE id = ?", params)
     conn.commit()
+    if action == "reset_planned":
+        # 人工重置为计划中：清掉 prepare 自动重试计数/耗尽标记，允许重新被 scheduler 选中
+        try:
+            dbmod.set_setting(conn, f"prepare_retry_count:{pid}", "0")
+            dbmod.set_setting(conn, f"prepare_retry_exhausted:{pid}", "")
+        except Exception:  # noqa: BLE001
+            pass
+    # 跳过 / 重置为计划中时释放对个人观点的预留；重置时把已 used 的观点恢复可用
+    if action in ("skip", "reset_planned"):
+        try:
+            from . import user_notes as user_notes_mod
+            user_notes_mod.release_notes_for_post(
+                conn, pid, reopen_used=(action == "reset_planned"),
+            )
+        except Exception:  # noqa: BLE001
+            pass
 
     return {
         "post_id": pid,

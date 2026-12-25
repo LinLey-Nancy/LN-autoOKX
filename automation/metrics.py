@@ -41,6 +41,17 @@ COMMENT_SYNC_SCHEDULE: Tuple[Tuple[str, int], ...] = (
 # 24h 档留 1 小时宽限，避免 2 分钟 tick 抖动错过最后一次扫描
 COMMENT_SYNC_MAX_AGE_SEC = 24 * 60 * 60 + 3600
 
+# 发布后首轮回读遇到「帖子发布中」会写进 posts.last_error；后续 metrics 成功回采即证明
+# 帖子已可正常读取，这类临时提示应自动清掉，避免假报错长期残留。
+_TRANSIENT_READBACK_MARKERS: Tuple[str, ...] = ("52001", "帖子发布中")
+
+
+def _is_transient_readback_error(err: Any) -> bool:
+    s = str(err or "").strip()
+    if not s or "回读失败" not in s:
+        return False
+    return any(marker in s for marker in _TRANSIENT_READBACK_MARKERS)
+
 
 # ---------------------------------------------------------------------------
 # 快照到期判定
@@ -575,6 +586,14 @@ def run_metrics(
             _update_post_metrics_state(
                 conn, post_id, info["review_state"], new_topic_alive, now_s
             )
+            # 本次 content_detail 回采成功：清理发布当日「回读失败：52001 帖子发布中」假报错
+            last_err = row["last_error"] if "last_error" in row.keys() else None
+            if _is_transient_readback_error(last_err):
+                conn.execute(
+                    "UPDATE posts SET last_error = NULL, updated_at = ? WHERE id = ?",
+                    (now_s, post_id),
+                )
+                conn.commit()
         except Exception as e:  # noqa: BLE001
             stats["errors"].append(f"{content_id} metric: {e}")
             continue

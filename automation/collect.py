@@ -7,23 +7,235 @@
 
 from __future__ import annotations
 
+import difflib
 import json
+import re
 import sqlite3
 import time
 import urllib.parse
 import urllib.request
-from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence
+from datetime import datetime
+from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
 from orbit import api
 
 from . import db as dbmod
-from .config import Config, now_iso, parse_datetime, to_iso
+from .config import Config, get_tz, now_iso, parse_datetime, to_iso
+from .rules import extract_asset_symbols, extract_topic_tags
 
 OKX_TICKER_URL = "https://www.okx.com/api/v5/market/ticker"
 OKX_USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 )
+
+# 常见的追踪 / 营销 query 参数（规范化去重时剥离，保留有语义的参数）
+TRACKING_QUERY_PARAMS = frozenset({
+    "utm_source", "utm_medium", "utm_campaign", "utm_term", "utm_content", "utm_id",
+    "fbclid", "gclid", "dclid", "msclkid", "yclid", "mc_cid", "mc_eid", "igshid",
+    "spm", "scm", "from", "source", "ref", "refer", "referrer", "share", "share_from",
+    "sharer", "si", "feature", "s_cid", "wickedid", "twclid", "ttclid",
+})
+
+# 来源可信度权重（官方/一线媒体/链上数据 > 聚合快讯 > 未知自媒体）
+_CREDIBLE_DOMAINS: Dict[str, float] = {
+    # 官方 / 交易所 / 监管 / 宏观机构
+    "okx.com": 1.0, "binance.com": 0.95, "coinbase.com": 0.95, "sec.gov": 1.0,
+    "federalreserve.gov": 1.0, "treasury.gov": 1.0, "bls.gov": 1.0, "cftc.gov": 1.0,
+    "kraken.com": 0.9, "bitfinex.com": 0.85,
+    # 一线媒体
+    "reuters.com": 0.95, "bloomberg.com": 0.95, "wsj.com": 0.9, "ft.com": 0.9,
+    "coindesk.com": 0.85, "theblock.co": 0.85, "cointelegraph.com": 0.8, "decrypt.co": 0.8,
+    "farside.co.uk": 0.9,
+    # 链上 / 数据
+    "defillama.com": 0.9, "llama.fi": 0.9, "coingecko.com": 0.9, "glassnode.com": 0.9,
+    "etherscan.io": 0.85, "alternative.me": 0.85, "deribit.com": 0.9,
+    "wisesheets.io": 0.6, "tradingview.com": 0.6,
+}
+_AGGREGATOR_SOURCES = frozenset({"okx_search", "aggregator", "rss", "feed"})
+
+_NORM_TITLE_STRIP_RE = re.compile(r"[\s\u3000!-/:-@\[-`{-~，。！？；：、（）【】「」『』《》“”‘’·…—\-]+")
+
+
+def normalize_material_url(url: Any) -> str:
+    """规范化素材 URL：去掉追踪参数、排序保留语义参数、去末尾斜杠与 fragment。"""
+    raw = str(url or "").strip()
+    if not raw:
+        return ""
+    try:
+        parts = urllib.parse.urlsplit(raw)
+    except ValueError:
+        return raw
+    scheme = (parts.scheme or "http").lower()
+    host = (parts.netloc or "").lower().rstrip(".")
+    query_pairs = []
+    try:
+        for k, v in urllib.parse.parse_qsl(parts.query, keep_blank_values=True):
+            if k.strip().lower() in TRACKING_QUERY_PARAMS:
+                continue
+            query_pairs.append((k, v))
+    except ValueError:
+        query_pairs = []
+    query_pairs.sort()
+    query = urllib.parse.urlencode(query_pairs)
+    path = parts.path or "/"
+    if len(path) > 1 and path.endswith("/"):
+        path = path.rstrip("/")
+    return urllib.parse.urlunsplit((scheme, host, path, query, ""))
+
+
+def normalize_material_title(title: Any) -> str:
+    """标题归一化：全角转半角风格、去空白与标点、统一小写。"""
+    s = str(title or "").strip()
+    if not s:
+        return ""
+    # 全角字母数字转半角
+    out_chars: List[str] = []
+    for ch in s:
+        code = ord(ch)
+        if 0xFF01 <= code <= 0xFF5E:
+            out_chars.append(chr(code - 0xFEE0))
+        elif code == 0x3000:
+            out_chars.append(" ")
+        else:
+            out_chars.append(ch)
+    s = "".join(out_chars).lower()
+    s = _NORM_TITLE_STRIP_RE.sub("", s)
+    return s
+
+
+def material_title_similarity(title_a: Any, title_b: Any) -> float:
+    """归一化标题相似度（0..1）；任一侧为空返回 0。"""
+    a = normalize_material_title(title_a)
+    b = normalize_material_title(title_b)
+    if not a or not b:
+        return 0.0
+    if a == b:
+        return 1.0
+    if len(a) < 4 or len(b) < 4:
+        return 1.0 if a == b else 0.0
+    return float(difflib.SequenceMatcher(None, a, b).ratio())
+
+
+def is_duplicate_material(
+    candidate: Dict[str, Any],
+    existing: Sequence[Dict[str, Any]],
+    *,
+    url: Optional[str] = None,
+    title: Optional[str] = None,
+    threshold: float = 0.88,
+) -> Optional[Dict[str, Any]]:
+    """判断候选素材是否与已有素材重复（同 norm URL 或标题相似度 ≥ threshold）。"""
+    if not isinstance(candidate, Mapping):
+        candidate = {}
+    cur_url = url if url is not None else candidate.get("url") or candidate.get("norm_url")
+    cur_title = title if title is not None else candidate.get("title")
+    norm_url = normalize_material_url(cur_url)
+    for item in existing or []:
+        if not isinstance(item, Mapping):
+            continue
+        other_url = normalize_material_url(item.get("norm_url") or item.get("url"))
+        if norm_url and other_url and norm_url == other_url:
+            return dict(item)
+        if material_title_similarity(cur_title, item.get("title")) >= threshold:
+            return dict(item)
+    return None
+
+
+def source_credibility_weight(source: Any = "", url: Any = "") -> float:
+    """来源可信度权重：官方/监管 1.0、一线媒体 ~0.85、链上数据 ~0.9、聚合 0.6、未知 0.45。
+
+    社区搜索（okx_search）等聚合来源即使链接落在 okx.com 上也按 0.6 处理（UGC，不是官方公告）；
+    官方行情（okx_market）等按域名/来源类型正常加权。
+    """
+    src = str(source or "").strip().lower()
+    if src in _AGGREGATOR_SOURCES or "search" in src or "hot" in src:
+        return 0.6
+    host = ""
+    raw_url = str(url or "").strip()
+    if raw_url:
+        try:
+            host = (urllib.parse.urlsplit(raw_url).hostname or "").lower().rstrip(".")
+        except ValueError:
+            host = ""
+    if host:
+        for domain, weight in _CREDIBLE_DOMAINS.items():
+            if host == domain or host.endswith("." + domain):
+                return float(weight)
+    if src in ("official", "regulator", "exchange"):
+        return 1.0
+    if src in ("media", "news"):
+        return 0.8
+    if src in ("onchain", "data", "metrics"):
+        return 0.9
+    return 0.45
+
+
+def freshness_weight(published_at: Any, now: Any = None, tz_name: Optional[str] = None) -> float:
+    """时效衰减权重：0–6h 1.0；6–24h 0.8；24–48h 0.55；>48h 0.25；未知 0.5。"""
+    pub = parse_datetime(published_at, tz_name) if published_at not in (None, "") else None
+    if pub is None:
+        return 0.5
+    now_dt = parse_datetime(now, tz_name) if now is not None else None
+    if now_dt is None:
+        now_dt = datetime.now(get_tz(tz_name))
+    try:
+        age_h = (now_dt - pub).total_seconds() / 3600.0
+    except Exception:  # noqa: BLE001
+        return 0.5
+    if age_h < 0:
+        return 1.0
+    if age_h <= 6:
+        return 1.0
+    if age_h <= 24:
+        return 0.8
+    if age_h <= 48:
+        return 0.55
+    return 0.25
+
+
+def material_weight(
+    source: Any,
+    url: Any = "",
+    published_at: Any = None,
+    *,
+    now: Any = None,
+    tz_name: Optional[str] = None,
+) -> Dict[str, float]:
+    """综合素材权重：可信度 × 时效衰减。"""
+    cred = source_credibility_weight(source, url)
+    fresh = freshness_weight(published_at, now=now, tz_name=tz_name)
+    return {
+        "credibility": round(cred, 3),
+        "freshness": round(fresh, 3),
+        "weight": round(cred * fresh, 4),
+    }
+
+
+def analyze_material_tags(title: Any, summary: Any = "") -> Dict[str, List[str]]:
+    """自动资产 / 题材标签：返回 {coins: [...], topics: [...]}。"""
+    text = f"{title or ''}\n{summary or ''}"
+    coins = extract_asset_symbols(text)
+    topics = extract_topic_tags(text)
+    return {"coins": coins, "topics": topics}
+
+
+def dedupe_material_rows(
+    rows: Sequence[Dict[str, Any]],
+    *,
+    threshold: float = 0.88,
+) -> Tuple[List[Dict[str, Any]], int]:
+    """对素材列表做 URL + 标题相似度去重，保留先出现的条目，返回 (保留列表, 丢弃数)。"""
+    kept: List[Dict[str, Any]] = []
+    dropped = 0
+    for row in rows or []:
+        if not isinstance(row, dict):
+            continue
+        if is_duplicate_material(row, kept, threshold=threshold) is not None:
+            dropped += 1
+            continue
+        kept.append(row)
+    return kept, dropped
 
 
 def _ts(value: Any, config: Optional[Config]) -> str:
@@ -148,10 +360,19 @@ def collect_search(
     api_client: Any = None,
     now: Any = None,
 ) -> Dict[str, Any]:
-    """按币种搜索热门帖，摘要写入 materials（source='okx_search'）。"""
+    """按币种搜索热门帖，摘要写入 materials（source='okx_search'），并做去重/加权/标签。"""
     client = api_client or api
     fetched_at = _ts(now, config)
-    stats: Dict[str, Any] = {"coins": list(coins), "rows_seen": 0, "materials_upserted": 0}
+    stats: Dict[str, Any] = {
+        "coins": list(coins),
+        "rows_seen": 0,
+        "materials_upserted": 0,
+        "duplicates_skipped": 0,
+    }
+    # 同一次采集内：不同 external_id 但 URL/标题重复的素材只保留一条（同 id 仍 upsert 合并标签）
+    seen_norm_urls: Dict[str, str] = {}
+    seen_titles: List[Tuple[str, str]] = []
+    tz_name = getattr(config, "tz", None) if config is not None else None
     for coin in coins:
         data = client.search(coin, size=size) or {}
         rows = data.get("contentDataList") or data.get("list") or []
@@ -162,13 +383,49 @@ def collect_search(
             if cid in (None, ""):
                 continue
             cid_s = str(cid)
+            stats["rows_seen"] += 1
             title = row.get("title") or ""
             content = row.get("content") or row.get("excerpt") or ""
             share_url = row.get("shareUrl") or ""
             url = share_url or f"{api.BASE_URL}/zh-hans/orbit/post/{cid_s}"
+            normalized_url = normalize_material_url(url)
             published_at = _to_iso_optional(
                 row.get("publishTime") or row.get("createTime"), config
             )
+            # 跨 id 重复检测（同一 external_id 仍走幂等 upsert 合并 coin_tags）
+            dup_with: Optional[str] = None
+            if normalized_url and normalized_url in seen_norm_urls and seen_norm_urls[normalized_url] != cid_s:
+                dup_with = seen_norm_urls[normalized_url]
+            elif title:
+                sim_hit = is_duplicate_material(
+                    {"title": title, "norm_url": normalized_url},
+                    [{"title": t, "norm_url": u} for t, u in seen_titles],
+                    threshold=0.88,
+                )
+                if sim_hit is not None:
+                    hit_ext = seen_norm_urls.get(str(sim_hit.get("norm_url") or ""), "")
+                    if hit_ext and hit_ext != cid_s:
+                        dup_with = hit_ext
+            if dup_with is not None:
+                stats["duplicates_skipped"] += 1
+                continue
+            auto_tags = analyze_material_tags(title, content)
+            coin_tags: List[str] = [str(coin).upper()]
+            for sym in auto_tags["coins"]:
+                if sym not in coin_tags:
+                    coin_tags.append(sym)
+            topic_tags = auto_tags["topics"]
+            weights = material_weight(
+                "okx_search", normalized_url or url, published_at, now=fetched_at, tz_name=tz_name,
+            )
+            meta = {
+                "norm_url": normalized_url,
+                "credibility": weights["credibility"],
+                "freshness": weights["freshness"],
+                "weight": weights["weight"],
+                "detected_coins": auto_tags["coins"],
+                "detected_topics": topic_tags,
+            }
             dbmod.upsert_material(
                 conn,
                 "okx_search",
@@ -176,12 +433,17 @@ def collect_search(
                 title=_clip(title, 200) if title else "",
                 url=url,
                 summary=_clip(content, 240),
-                coin_tags=[coin],
+                coin_tags=coin_tags,
+                topic_tags=topic_tags,
                 published_at=published_at,
                 fetched_at=fetched_at,
                 raw=row,
+                meta=meta,
             )
-            stats["rows_seen"] += 1
+            if normalized_url:
+                seen_norm_urls[normalized_url] = cid_s
+            if title:
+                seen_titles.append((title, normalized_url))
             stats["materials_upserted"] += 1
     return stats
 
@@ -268,17 +530,34 @@ def collect_market(
         coin = inst_id.split("-")[0].upper()
         published_at = _to_iso_optional(ts, config)
         url = f"https://www.okx.com/zh-hans/trade-spot/{inst_id.lower()}"
+        summary_text = _ticker_summary(raw)
+        auto_tags = analyze_material_tags(f"OKX 行情 {inst_id}", summary_text)
+        topic_tags = auto_tags["topics"]
+        weights = material_weight(
+            "okx_market", url, published_at, now=fetched_at,
+            tz_name=(config.tz if config is not None else None),
+        )
+        meta = {
+            "norm_url": normalize_material_url(url),
+            "credibility": weights["credibility"],
+            "freshness": weights["freshness"],
+            "weight": weights["weight"],
+            "detected_coins": auto_tags["coins"],
+            "detected_topics": topic_tags,
+        }
         dbmod.upsert_material(
             conn,
             "okx_market",
             external_id,
             title=f"OKX 行情 {inst_id}",
             url=url,
-            summary=_ticker_summary(raw),
+            summary=summary_text,
             coin_tags=[coin],
+            topic_tags=topic_tags,
             published_at=published_at,
             fetched_at=fetched_at,
             raw=raw,
+            meta=meta,
         )
         stats["materials_upserted"] += 1
     return stats

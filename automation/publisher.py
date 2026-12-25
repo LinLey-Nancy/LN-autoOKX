@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import inspect
 import json
+import logging
 import os
 import re
 import sqlite3
@@ -49,6 +50,10 @@ STEP_PUBLISH = "publish"
 MIN_INTERVAL_FLOOR_MIN = 15
 AUTO_PUBLISH_MODES = ("auto", "auto_publish", "full_auto")
 DEFAULT_TIMEOUT_SEC = 600.0
+logger = logging.getLogger(__name__)
+# 发布成功后回读 content_detail 若遇到「52001 帖子发布中」等临时状态，按此间隔退避重试
+READBACK_RETRY_DELAYS: Tuple[float, ...] = (5.0, 15.0, 30.0)
+READBACK_PUBLISHING_MARKERS: Tuple[str, ...] = ("52001", "帖子发布中")
 
 _ACTIVITY_KEY_RE = re.compile(r'"activityKey"\s*:\s*"([^"]*)"')
 _CONTENT_ID_LINE_RE = re.compile(r"(?m)^\s*contentId=([^\s]+)\s*$")
@@ -90,12 +95,24 @@ def _clip(text: Any, limit: int = 400) -> str:
     return s[: max(0, limit - 1)] + "…"
 
 
+def _wall_now(config: Optional[Config]) -> datetime:
+    """当前真实时钟（测试可 patch 模拟发布耗时）。"""
+    tz_name = getattr(config, "tz", None) if config is not None else None
+    return datetime.now(get_tz(tz_name))
+
+
 def _now_dt(now: Any, config: Optional[Config]) -> datetime:
     tz_name = getattr(config, "tz", None) if config is not None else None
     if now is None:
-        return datetime.now(get_tz(tz_name))
+        return _wall_now(config)
     dt = parse_datetime(now, tz_name)
-    return dt if dt is not None else datetime.now(get_tz(tz_name))
+    return dt if dt is not None else _wall_now(config)
+
+
+def _is_publishing_readback_error(err: Any) -> bool:
+    """回读错误是否属于「帖子发布中」类临时状态（值得退避重试）。"""
+    s = str(err or "")
+    return any(marker in s for marker in READBACK_PUBLISHING_MARKERS)
 
 
 def _iso(dt: datetime, config: Optional[Config]) -> str:
@@ -620,6 +637,7 @@ def publish_post(
     chrome_checker: Optional[Callable[..., Any]] = None,
     chrome_starter: Optional[Callable[..., Any]] = None,
     chrome_stopper: Optional[Callable[..., Any]] = None,
+    sleep_fn: Optional[Callable[[float], Any]] = None,
 ) -> Dict[str, Any]:
     """执行一条 ready 帖子的安全发布流程，返回结构化结果。
 
@@ -630,6 +648,7 @@ def publish_post(
     """
     started_iso = now_iso(getattr(config, "tz", None))
     started_mono = time.monotonic()
+    sleep = sleep_fn or time.sleep
     now_dt = _now_dt(now, config)
     now_s = _iso(now_dt, config)
     checks: List[Dict[str, Any]] = []
@@ -749,6 +768,15 @@ def publish_post(
     final_text = str(_row_get(post, "final_text") or "").strip()
     if not _check("final_text", bool(final_text), f"final_text 长度={len(final_text)}"):
         return _block("final_text_empty", "帖子 final_text 为空，拒绝发布")
+    # 长文试验帖（post_kind=long）超过短帖发布器上限时提前拦截并说明原因，避免 orbit post  cryptic 失败
+    post_kind = str(_row_get(post, "post_kind") or "short").strip().lower()
+    long_js_len = len(final_text.encode("utf-16-le")) // 2 if final_text else 0
+    if post_kind == "long" and long_js_len > 500:
+        return _block(
+            "long_post_requires_article",
+            f"长文试验帖（post_kind=long，{long_js_len} 字）超过短帖发布器上限 500 字："
+            "orbit post 仅支持短帖，请人工用 orbit article 发布或保留 ready 供审阅",
+        )
 
     # --- 门禁 4：静默时段 -------------------------------------------------
     quiet_start = dbmod.get_setting(conn, "quiet_start", dbmod.DEFAULT_SETTINGS.get("quiet_start", "00:00"))
@@ -949,36 +977,57 @@ def publish_post(
 
         # --- 发布成功：解析 contentId 并延迟回读 --------------------------
         content_id = extract_content_id(output_text)
-        actual_at = now_s
+        # actual_at 以实际发布完成时刻为准：生产路径（now=None）取当前时钟；
+        # 显式传入 now 的测试/回放沿用注入时间（gate/间隔判断仍用 now_s）。
+        actual_at = _iso(_wall_now(config), config) if now is None else now_s
         info: Dict[str, Any] = {}
         raw_detail: Any = None
         topic_alive: Optional[int] = None
         readback_error: Optional[str] = None
+        readback_retries = 0
 
         if content_id:
             delay = float(readback_delay_sec) if readback_delay_sec is not None else 0.0
             if delay > 0:
-                time.sleep(delay)
+                sleep(delay)
             client = api_client or orbit_api
-            try:
-                raw_detail = client.content_detail(content_id)
-                info = metrics_mod.extract_detail(raw_detail)
-                topic_alive = metrics_mod.topic_alive_from_detail(
-                    info.get("topics"), _row_get(post, "topic_id"),
-                    _row_get(post, "topic_title"), conn,
-                )
-            except Exception as e:  # noqa: BLE001
-                readback_error = f"{type(e).__name__}: {e}"
-                info = {}
-                if _looks_login_invalid(readback_error):
-                    alert_id = _alert(
-                        conn, f"publish_login_invalid:{pid}", "error",
-                        f"发帖回读登录态失效：post #{pid}",
-                        f"content_id={content_id}；{readback_error}",
-                        now_s=now_s,
+            retry_delays = list(READBACK_RETRY_DELAYS)
+            while True:
+                try:
+                    raw_detail = client.content_detail(content_id)
+                    info = metrics_mod.extract_detail(raw_detail)
+                    topic_alive = metrics_mod.topic_alive_from_detail(
+                        info.get("topics"), _row_get(post, "topic_id"),
+                        _row_get(post, "topic_title"), conn,
                     )
-                    if alert_id is not None:
-                        alerts_created += 1
+                    readback_error = None
+                    break
+                except Exception as e:  # noqa: BLE001
+                    readback_error = f"{type(e).__name__}: {e}"
+                    if (
+                        readback_retries < len(retry_delays)
+                        and _is_publishing_readback_error(readback_error)
+                    ):
+                        # 52001「帖子发布中」：按 (5, 15, 30) 秒退避重试
+                        wait_sec = retry_delays[readback_retries]
+                        readback_retries += 1
+                        logger.info(
+                            "回读遇到临时状态（第 %d 次重试，等待 %.0fs）：%s",
+                            readback_retries, wait_sec, _clip(readback_error, 160),
+                        )
+                        sleep(wait_sec)
+                        continue
+                    info = {}
+                    if _looks_login_invalid(readback_error):
+                        alert_id = _alert(
+                            conn, f"publish_login_invalid:{pid}", "error",
+                            f"发帖回读登录态失效：post #{pid}",
+                            f"content_id={content_id}；{readback_error}",
+                            now_s=now_s,
+                        )
+                        if alert_id is not None:
+                            alerts_created += 1
+                    break
 
         review_state = info.get("review_state") if info else None
         conn.execute(
@@ -997,6 +1046,12 @@ def publish_post(
             ),
         )
         conn.commit()
+        # 发布成功后兜底确保引用的个人观点已标记 used（gate 阶段通常已标，幂等）
+        try:
+            from . import user_notes as user_notes_mod
+            user_notes_mod.mark_post_notes_used(conn, pid, config=config, now=now_s)
+        except Exception:  # noqa: BLE001
+            pass
 
         if content_id and info:
             try:
@@ -1047,6 +1102,7 @@ def publish_post(
             review_state=review_state,
             topic_alive=topic_alive,
             readback_error=readback_error,
+            readback_retries=readback_retries,
         )
     finally:
         if tmp_dir_obj is not None:
@@ -1061,6 +1117,7 @@ __all__ = [
     "STEP_PUBLISH",
     "MIN_INTERVAL_FLOOR_MIN",
     "AUTO_PUBLISH_MODES",
+    "READBACK_RETRY_DELAYS",
     "is_quiet_hours",
     "extract_cash_tags",
     "extract_activity_keys",

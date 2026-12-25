@@ -792,11 +792,11 @@ class TestHealth(unittest.TestCase):
         cfg = Config(root_dir=Path(tempfile.gettempdir()), cdp_url="http://127.0.0.1:1")
         res = health_mod.check_chrome(cfg, timeout=0.5)
         self.assertEqual(res["name"], "chrome_cdp")
-        self.assertIn(res["status"], ("warn", "ok"))
+        self.assertIn(res["status"], ("info", "warn", "ok"))
         self.assertIn("detail", res)
 
-    def test_check_login_bridge_error_is_chrome_not_started_warn(self):
-        """Chrome 没开时 whoami 报浏览器桥错误，应报 warn（无法检查），而不是 error 未登录。"""
+    def test_check_login_bridge_error_is_chrome_not_started_info(self):
+        """Chrome 没开时 whoami 报浏览器桥错误，应报 info（属正常），而不是 error 未登录。"""
         bridge_err = (
             "浏览器桥错误：browser-harness 退出码 1: browser-harness: fatal: "
             "BU_CDP_URL=http://127.0.0.1:9333 unreachable after 30s: ConnectionRefusedError "
@@ -812,11 +812,11 @@ class TestHealth(unittest.TestCase):
                 cfg, runner=lambda c: {"returncode": 1, "output": bridge_err, "error": None}
             )
             self.assertEqual(res["name"], "orbit_login")
-            self.assertEqual(res["status"], "warn")
+            self.assertEqual(res["status"], "info")
             self.assertIn("Agent Chrome 未启动", res["detail"])
             self.assertTrue(res["raw"]["chrome_unavailable"])
 
-            # 总体降级为 warn，不再假装登录失效（error）
+            # 不再假装登录失效（error），也不再因 Chrome 按需关闭而持续 warn
             conn = dbmod.init_db(cfg.db_path)
             try:
                 class FakeApi:
@@ -830,13 +830,13 @@ class TestHealth(unittest.TestCase):
                     api_client=FakeApi(),
                     whoami_runner=lambda c: {"returncode": 1, "output": bridge_err, "error": None},
                 )
-                self.assertEqual(summary["status"], "warn")
+                self.assertEqual(summary["status"], "ok")
                 self.assertNotIn("error", summary["summary"])
             finally:
                 conn.close()
 
     def test_run_health_skips_whoami_when_chrome_unreachable(self):
-        """Chrome CDP 不可达时不再傻等 whoami 子进程（30~60s），直接记 warn。"""
+        """Chrome CDP 不可达时不再傻等 whoami 子进程（30~60s），按需未启动记 info，不再拖成 warn。"""
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             cfg = make_config(root)
@@ -854,11 +854,11 @@ class TestHealth(unittest.TestCase):
                 elapsed = time.perf_counter() - started
                 self.assertLess(elapsed, 5.0)
                 by_name = {c["name"]: c for c in res["checks"]}
-                self.assertEqual(by_name["chrome_cdp"]["status"], "warn")
-                self.assertEqual(by_name["orbit_login"]["status"], "warn")
+                self.assertEqual(by_name["chrome_cdp"]["status"], "info")
+                self.assertEqual(by_name["orbit_login"]["status"], "info")
                 self.assertIn("Agent Chrome 未启动", by_name["orbit_login"]["detail"])
                 self.assertTrue(by_name["orbit_login"]["raw"]["chrome_unavailable"])
-                self.assertEqual(res["status"], "warn")
+                self.assertEqual(res["status"], "ok")
             finally:
                 conn.close()
 

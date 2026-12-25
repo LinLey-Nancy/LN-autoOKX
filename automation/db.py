@@ -222,6 +222,41 @@ CREATE TABLE IF NOT EXISTS comment_syncs (
 CREATE INDEX IF NOT EXISTS idx_comment_syncs_content ON comment_syncs(content_id);
 """
 
+# 阶段 7 增量扩展：幂等建表 + PRAGMA table_info 检查后安全 ALTER TABLE。
+# 不改变既有 schema_version 编号（旧库/旧测试保持兼容），每次 migrate() 都会补齐缺失对象。
+_SCHEMA_V3_EXTRA = """
+CREATE TABLE IF NOT EXISTS user_notes (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    text TEXT NOT NULL,
+    scope TEXT NOT NULL DEFAULT 'general'
+        CHECK (scope IN ('price','event','evergreen','general')),
+    symbols_json TEXT,
+    price_anchors_json TEXT,
+    created_at TEXT NOT NULL,
+    expires_at TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'active'
+        CHECK (status IN ('active','used','expired','deleted')),
+    used_post_id INTEGER REFERENCES posts(id) ON DELETE SET NULL,
+    used_at TEXT,
+    last_check_at TEXT,
+    last_check_note TEXT,
+    source TEXT NOT NULL DEFAULT 'cli',
+    meta_json TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_user_notes_status ON user_notes(status);
+CREATE INDEX IF NOT EXISTS idx_user_notes_expires_at ON user_notes(expires_at);
+CREATE INDEX IF NOT EXISTS idx_user_notes_created_at ON user_notes(created_at);
+"""
+
+# 安全增量列：(表, 列名, 列定义)
+_EXTRA_COLUMNS = [
+    ("posts", "post_kind", "TEXT NOT NULL DEFAULT 'short'"),
+    ("posts", "user_note_ids_json", "TEXT"),
+    ("materials", "topic_tags_json", "TEXT"),
+    ("materials", "meta_json", "TEXT"),
+]
+
 MIGRATIONS = [
     (1, _SCHEMA_V1),
     (2, _SCHEMA_V2),
@@ -250,6 +285,38 @@ def connect(db_path: Union[str, Path]) -> sqlite3.Connection:
     return conn
 
 
+def _table_columns(conn: sqlite3.Connection, table: str) -> set:
+    """读取表的现有列名集合（用于安全增量 ALTER TABLE）。"""
+    try:
+        rows = conn.execute(f"PRAGMA table_info({table})").fetchall()
+    except sqlite3.Error:
+        return set()
+    return {str(r[1]) for r in rows}
+
+
+def _add_column_if_missing(conn: sqlite3.Connection, table: str, column: str, ddl: str) -> bool:
+    """幂等补列：列已存在则跳过。返回是否实际执行了 ALTER TABLE。"""
+    if column in _table_columns(conn, table):
+        return False
+    conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {ddl}")
+    return True
+
+
+def ensure_schema_extensions(conn: sqlite3.Connection) -> None:
+    """幂等应用阶段 7 扩展（user_notes 表 / posts.post_kind / materials 标签列等）。
+
+    不写 schema_version，兼容旧库与既有 schema_version 断言；重复调用安全。
+    """
+    conn.executescript(_SCHEMA_V3_EXTRA)
+    for table, column, ddl in _EXTRA_COLUMNS:
+        try:
+            _add_column_if_missing(conn, table, column, ddl)
+        except sqlite3.Error:
+            # 表不存在等极端情况不阻塞主迁移
+            continue
+    conn.commit()
+
+
 def migrate(conn: sqlite3.Connection) -> int:
     """幂等执行 schema 迁移，返回当前 schema 版本号。"""
     conn.execute(
@@ -268,6 +335,8 @@ def migrate(conn: sqlite3.Connection) -> int:
         )
         conn.commit()
         current = version
+    # 阶段 7 增量扩展（建 user_notes、补 posts.post_kind 等），幂等且不改版本号
+    ensure_schema_extensions(conn)
     return current
 
 
@@ -593,6 +662,46 @@ def add_comment_sync(
 # materials
 # ---------------------------------------------------------------------------
 
+def _merge_json_list(raw: Any, extra: Optional[Iterable[str]] = None, *, upper: bool = False) -> str:
+    out: List[str] = []
+    try:
+        if isinstance(raw, str) and raw.strip():
+            parsed = json.loads(raw)
+            if isinstance(parsed, list):
+                out.extend(str(x) for x in parsed)
+        elif isinstance(raw, (list, tuple)):
+            out.extend(str(x) for x in raw)
+    except (ValueError, TypeError):
+        out = []
+    for t in extra or []:
+        ts = str(t).strip()
+        if upper:
+            ts = ts.upper()
+        if ts and ts not in out:
+            out.append(ts)
+    return json.dumps(out, ensure_ascii=False)
+
+
+def _merge_json_obj(raw: Any, extra: Any) -> Optional[str]:
+    if extra is None:
+        return raw if isinstance(raw, str) else _raw(raw)
+    base: Dict[str, Any] = {}
+    try:
+        if isinstance(raw, str) and raw.strip():
+            parsed = json.loads(raw)
+            if isinstance(parsed, dict):
+                base = dict(parsed)
+        elif isinstance(raw, dict):
+            base = dict(raw)
+    except (ValueError, TypeError):
+        base = {}
+    if isinstance(extra, Mapping):
+        base.update(extra)
+    else:
+        base["value"] = extra
+    return json.dumps(base, ensure_ascii=False, separators=(",", ":"))
+
+
 def upsert_material(
     conn: sqlite3.Connection,
     source: str,
@@ -602,56 +711,48 @@ def upsert_material(
     url: Optional[str] = None,
     summary: Optional[str] = None,
     coin_tags: Optional[Iterable[str]] = None,
+    topic_tags: Optional[Iterable[str]] = None,
     published_at: Any = None,
     fetched_at: Any = None,
     raw: Any = None,
+    meta: Any = None,
 ) -> int:
-    """按 (source, external_id) 幂等写入素材；已存在时合并 coin_tags。"""
+    """按 (source, external_id) 幂等写入素材；已存在时合并 coin/topic 标签与 meta。"""
     ext = str(external_id)
     fetched_s = _ts(fetched_at)
     pub_s = _ts(published_at) if published_at is not None else None
     raw_s = _raw(raw)
     existing = conn.execute(
-        "SELECT id, coin_tags_json FROM materials WHERE source = ? AND external_id = ?",
+        "SELECT id, coin_tags_json, topic_tags_json, meta_json FROM materials "
+        "WHERE source = ? AND external_id = ?",
         (source, ext),
     ).fetchone()
     if existing is not None:
-        tags: List[str] = []
-        try:
-            old_tags = json.loads(existing["coin_tags_json"]) if existing["coin_tags_json"] else []
-            if isinstance(old_tags, list):
-                tags.extend(str(x) for x in old_tags)
-        except (ValueError, TypeError):
-            pass
-        for t in coin_tags or []:
-            ts = str(t).upper()
-            if ts not in tags:
-                tags.append(ts)
+        merged_coins = _merge_json_list(existing["coin_tags_json"], coin_tags, upper=True)
+        merged_topics = _merge_json_list(existing["topic_tags_json"], topic_tags, upper=False)
+        merged_meta = _merge_json_obj(existing["meta_json"], meta)
         conn.execute(
             "UPDATE materials SET title = COALESCE(?, title), url = COALESCE(?, url), "
-            "summary = COALESCE(?, summary), coin_tags_json = ?, "
+            "summary = COALESCE(?, summary), coin_tags_json = ?, topic_tags_json = ?, "
             "published_at = COALESCE(?, published_at), fetched_at = ?, "
-            "raw_json = COALESCE(?, raw_json) WHERE id = ?",
+            "raw_json = COALESCE(?, raw_json), meta_json = COALESCE(?, meta_json) WHERE id = ?",
             (
-                title, url, summary,
-                json.dumps(tags, ensure_ascii=False),
-                pub_s, fetched_s, raw_s, existing["id"],
+                title, url, summary, merged_coins, merged_topics,
+                pub_s, fetched_s, raw_s, merged_meta, existing["id"],
             ),
         )
         conn.commit()
         return int(existing["id"])
-    tags_new: List[str] = []
-    for t in coin_tags or []:
-        ts = str(t).upper()
-        if ts not in tags_new:
-            tags_new.append(ts)
+    coins_s = _merge_json_list("[]", coin_tags, upper=True)
+    topics_s = _merge_json_list("[]", topic_tags, upper=False)
+    meta_s = _merge_json_obj(None, meta) if meta is not None else None
     cur = conn.execute(
         "INSERT INTO materials(source, external_id, title, url, summary, coin_tags_json, "
-        "published_at, fetched_at, raw_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        "topic_tags_json, published_at, fetched_at, raw_json, meta_json) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         (
-            source, ext, title, url, summary,
-            json.dumps(tags_new, ensure_ascii=False),
-            pub_s, fetched_s, raw_s,
+            source, ext, title, url, summary, coins_s, topics_s,
+            pub_s, fetched_s, raw_s, meta_s,
         ),
     )
     conn.commit()
@@ -695,3 +796,268 @@ def enqueue_alert(
     )
     conn.commit()
     return int(cur.lastrowid)
+
+
+# ---------------------------------------------------------------------------
+# user_notes（个人观点投喂）安全 CRUD / 状态更新 / 过期清理
+# ---------------------------------------------------------------------------
+
+USER_NOTE_SCOPES = ("price", "event", "evergreen", "general")
+USER_NOTE_STATUSES = ("active", "used", "expired", "deleted")
+
+_USER_NOTE_WRITABLE = {
+    "text", "scope", "symbols_json", "price_anchors_json", "created_at", "expires_at",
+    "status", "used_post_id", "used_at", "last_check_at", "last_check_note",
+    "source", "meta_json",
+}
+
+
+def create_user_note(
+    conn: sqlite3.Connection,
+    text: str,
+    *,
+    scope: str = "general",
+    symbols: Optional[Iterable[str]] = None,
+    price_anchors: Optional[Iterable[Mapping[str, Any]]] = None,
+    created_at: Any = None,
+    expires_at: Any = None,
+    status: str = "active",
+    source: str = "cli",
+    meta: Any = None,
+    tz_name: Optional[str] = None,
+) -> int:
+    """写入一条个人观点，返回 user_notes.id。scope/status 做白名单校验。"""
+    body = str(text or "").strip()
+    if not body:
+        raise ValueError("观点内容不能为空")
+    scope_s = str(scope or "general").strip().lower()
+    if scope_s not in USER_NOTE_SCOPES:
+        scope_s = "general"
+    status_s = str(status or "active").strip().lower()
+    if status_s not in USER_NOTE_STATUSES:
+        status_s = "active"
+    created_s = _ts(created_at, tz_name)
+    expires_s = _ts(expires_at, tz_name) if expires_at is not None else created_s
+    cur = conn.execute(
+        "INSERT INTO user_notes(text, scope, symbols_json, price_anchors_json, created_at, "
+        "expires_at, status, source, meta_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        (
+            body,
+            scope_s,
+            _merge_json_list("[]", symbols, upper=True),
+            json.dumps(list(price_anchors or []), ensure_ascii=False, separators=(",", ":")),
+            created_s,
+            expires_s,
+            status_s,
+            str(source or "cli").strip() or "cli",
+            _raw(meta),
+        ),
+    )
+    conn.commit()
+    return int(cur.lastrowid)
+
+
+def get_user_note(conn: sqlite3.Connection, note_id: Any) -> Optional[sqlite3.Row]:
+    """按 id 读取个人观点；ID 非法/不存在返回 None（不抛异常）。"""
+    try:
+        nid = int(note_id)
+    except (TypeError, ValueError):
+        return None
+    try:
+        return conn.execute("SELECT * FROM user_notes WHERE id = ?", (nid,)).fetchone()
+    except sqlite3.Error:
+        return None
+
+
+def list_user_notes(
+    conn: sqlite3.Connection,
+    *,
+    status: Optional[str] = None,
+    statuses: Optional[Iterable[str]] = None,
+    limit: int = 50,
+    newest_first: bool = True,
+) -> List[sqlite3.Row]:
+    """列出个人观点（可按状态过滤，默认按 id 倒序）。"""
+    where = ""
+    params: List[Any] = []
+    if statuses is not None:
+        vals = [str(s) for s in statuses if str(s).strip()]
+        if vals:
+            where = "WHERE status IN (" + ",".join("?" for _ in vals) + ")"
+            params.extend(vals)
+    elif status is not None:
+        where = "WHERE status = ?"
+        params.append(str(status))
+    order = "DESC" if newest_first else "ASC"
+    try:
+        lim = max(1, int(limit))
+    except (TypeError, ValueError):
+        lim = 50
+    rows = conn.execute(
+        f"SELECT * FROM user_notes {where} ORDER BY id {order} LIMIT ?",
+        params + [lim],
+    ).fetchall()
+    return list(rows)
+
+
+def update_user_note(conn: sqlite3.Connection, note_id: Any, **fields: Any) -> bool:
+    """受控更新 user_notes 字段（白名单过滤），返回是否有行被更新。"""
+    try:
+        nid = int(note_id)
+    except (TypeError, ValueError):
+        return False
+    updates: Dict[str, Any] = {}
+    for key, value in fields.items():
+        if key not in _USER_NOTE_WRITABLE:
+            continue
+        if key == "symbols_json" and isinstance(value, (list, tuple)):
+            updates[key] = _merge_json_list("[]", value, upper=True)
+        elif key == "price_anchors_json" and isinstance(value, (list, tuple)):
+            updates[key] = json.dumps(list(value), ensure_ascii=False, separators=(",", ":"))
+        elif key == "meta_json" and isinstance(value, Mapping):
+            row = get_user_note(conn, nid)
+            updates[key] = _merge_json_obj(row["meta_json"] if row is not None else None, value)
+        elif key == "meta_json" and isinstance(value, (list, tuple)):
+            updates[key] = _raw(value)
+        else:
+            updates[key] = value
+    if not updates:
+        return False
+    cols = ", ".join(f"{k} = ?" for k in updates)
+    cur = conn.execute(
+        f"UPDATE user_notes SET {cols} WHERE id = ?",
+        list(updates.values()) + [nid],
+    )
+    conn.commit()
+    return int(cur.rowcount or 0) > 0
+
+
+def set_user_note_status(
+    conn: sqlite3.Connection,
+    note_id: Any,
+    status: str,
+    *,
+    check_note: Optional[str] = None,
+    checked_at: Any = None,
+    used_post_id: Optional[int] = None,
+    used_at: Any = None,
+    meta: Any = None,
+    clear_used: bool = False,
+    tz_name: Optional[str] = None,
+) -> bool:
+    """安全更新个人观点状态（active/used/expired/deleted）并记录校验/使用信息。"""
+    status_s = str(status or "").strip().lower()
+    if status_s not in USER_NOTE_STATUSES:
+        raise ValueError(f"非法 user_notes 状态：{status!r}")
+    try:
+        nid = int(note_id)
+    except (TypeError, ValueError):
+        return False
+    row = get_user_note(conn, nid)
+    if row is None:
+        return False
+    now_s = _ts(checked_at if checked_at is not None else None, tz_name)
+    sets = ["status = ?"]
+    params: List[Any] = [status_s]
+    if check_note is not None:
+        sets.append("last_check_note = ?")
+        params.append(str(check_note))
+    if checked_at is not None or status_s in ("expired", "used") or check_note is not None:
+        sets.append("last_check_at = ?")
+        params.append(now_s)
+    if used_post_id is not None:
+        sets.append("used_post_id = ?")
+        params.append(int(used_post_id))
+    if used_at is not None:
+        sets.append("used_at = ?")
+        params.append(_ts(used_at, tz_name))
+    elif status_s == "used":
+        sets.append("used_at = COALESCE(used_at, ?)")
+        params.append(now_s)
+    if clear_used:
+        sets.append("used_post_id = NULL")
+        sets.append("used_at = NULL")
+    if meta is not None:
+        sets.append("meta_json = ?")
+        params.append(_merge_json_obj(row["meta_json"], meta))
+    params.append(nid)
+    conn.execute(f"UPDATE user_notes SET {', '.join(sets)} WHERE id = ?", params)
+    conn.commit()
+    return True
+
+
+def delete_user_note(
+    conn: sqlite3.Connection,
+    note_id: Any,
+    *,
+    when: Any = None,
+    reason: Optional[str] = None,
+    tz_name: Optional[str] = None,
+) -> bool:
+    """软删除个人观点（status='deleted'）；已删除时返回 False。"""
+    row = get_user_note(conn, note_id)
+    if row is None or str(row["status"] or "") == "deleted":
+        return False
+    return set_user_note_status(
+        conn, note_id, "deleted",
+        check_note=reason or "用户删除",
+        checked_at=when or now_iso(tz_name),
+        tz_name=tz_name,
+    )
+
+
+def mark_user_note_used(
+    conn: sqlite3.Connection,
+    note_id: Any,
+    post_id: Any,
+    *,
+    now: Any = None,
+    tz_name: Optional[str] = None,
+) -> bool:
+    """把个人观点标记为已使用（进入 ready / published 后调用，幂等）。"""
+    row = get_user_note(conn, note_id)
+    if row is None:
+        return False
+    if str(row["status"] or "") in ("deleted", "expired"):
+        return False
+    try:
+        pid = int(post_id)
+    except (TypeError, ValueError):
+        return False
+    if str(row["status"] or "") == "used" and row["used_post_id"] not in (None, pid):
+        return False
+    return set_user_note_status(
+        conn, note_id, "used",
+        used_post_id=pid,
+        used_at=now if now is not None else now_iso(tz_name),
+        checked_at=now if now is not None else now_iso(tz_name),
+        tz_name=tz_name,
+    )
+
+
+def expire_user_notes_due(
+    conn: sqlite3.Connection,
+    now: Any = None,
+    *,
+    tz_name: Optional[str] = None,
+) -> int:
+    """把已超过 expires_at 的 active 观点标记为 expired，返回更新条数。"""
+    now_s = _ts(now, tz_name)
+    now_dt = parse_datetime(now_s, tz_name)
+    rows = conn.execute("SELECT id, expires_at FROM user_notes WHERE status = 'active'").fetchall()
+    expired_ids: List[int] = []
+    for row in rows:
+        exp = parse_datetime(row["expires_at"], tz_name)
+        if exp is None:
+            continue
+        if now_dt is not None and now_dt >= exp:
+            expired_ids.append(int(row["id"]))
+    for nid in expired_ids:
+        conn.execute(
+            "UPDATE user_notes SET status = 'expired', last_check_at = ?, "
+            "last_check_note = COALESCE(last_check_note, '已超过预计有效期') WHERE id = ?",
+            (now_s, nid),
+        )
+    if expired_ids:
+        conn.commit()
+    return len(expired_ids)

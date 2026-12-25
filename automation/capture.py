@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""自动截图模块：为 has_images=1 的帖子截取 2 张公开网页配图（至少 2 张合格才生效）。
+"""自动截图模块：优先本地数据图卡片（2 张互补 PNG），失败回退公开网页截图。
 
 安全约束：
 - 只允许截取公开页面（``is_safe_public_url`` 黑名单拦截 OKX 账户 / 资产 /
@@ -1172,6 +1172,237 @@ def _stored_image_path(path: Path, config: Optional[Config] = None) -> str:
     return str(path)
 
 
+def default_market_fetcher(config: Optional[Config] = None) -> Dict[str, Any]:
+    """默认行情快照抓取（供本地数据图卡片使用）；任何失败由调用方降级处理。"""
+    from .market import fetch_market_snapshot
+    return fetch_market_snapshot(config)
+
+
+def _is_truthy_flag(value: Any) -> bool:
+    return _is_truthy(value)
+
+
+def _chart_materials_for_post(
+    conn: sqlite3.Connection,
+    post_row: Any,
+    *,
+    limit: int = 8,
+) -> List[Dict[str, Any]]:
+    """为数据图时间线/要点卡挑选与帖子相关的近期素材（含标签与权重）。"""
+    try:
+        rows = conn.execute(
+            "SELECT source, external_id, title, url, summary, coin_tags_json, "
+            "COALESCE(topic_tags_json, '[]') AS topic_tags_json, "
+            "COALESCE(meta_json, '{}') AS meta_json, published_at, fetched_at "
+            "FROM materials ORDER BY COALESCE(fetched_at, published_at) DESC, id DESC LIMIT 80"
+        ).fetchall()
+    except Exception:  # noqa: BLE001
+        return []
+    blob = _post_text_blob(post_row)
+    blob_upper = blob.upper()
+    tokens = {w.upper() for w in re.findall(r"[A-Za-z]{3,}", blob)}
+    cn = re.sub(r"[^\u4e00-\u9fff]", "", blob)
+    bigrams = {cn[i:i + 2] for i in range(max(0, len(cn) - 1))}
+    scored: List[Tuple[float, str, Dict[str, Any]]] = []
+    for row in rows:
+        tags: List[str] = []
+        topics: List[str] = []
+        meta: Dict[str, Any] = {}
+        try:
+            parsed_tags = json.loads(row["coin_tags_json"]) if row["coin_tags_json"] else []
+            if isinstance(parsed_tags, list):
+                tags = [str(t) for t in parsed_tags]
+        except (ValueError, TypeError):
+            tags = []
+        try:
+            parsed_topics = json.loads(row["topic_tags_json"]) if row["topic_tags_json"] else []
+            if isinstance(parsed_topics, list):
+                topics = [str(t) for t in parsed_topics]
+        except (ValueError, TypeError):
+            topics = []
+        try:
+            parsed_meta = json.loads(row["meta_json"]) if row["meta_json"] else {}
+            if isinstance(parsed_meta, dict):
+                meta = parsed_meta
+        except (ValueError, TypeError):
+            meta = {}
+        score = 0.0
+        for tag in tags:
+            if str(tag).upper() in blob_upper:
+                score += 2.0
+        for tp in topics:
+            if str(tp) in blob:
+                score += 1.0
+        title = str(row["title"] or "")
+        summary = str(row["summary"] or "")
+        title_tokens = {w.upper() for w in re.findall(r"[A-Za-z]{3,}", title + " " + summary)}
+        score += min(3.0, float(len(tokens & title_tokens)) * 0.8)
+        text_cn = re.sub(r"[^\u4e00-\u9fff]", "", title + summary)
+        if text_cn:
+            bg_overlap = len(bigrams & {text_cn[i:i + 2] for i in range(max(0, len(text_cn) - 1))})
+            score += min(3.0, float(bg_overlap) * 0.35)
+        try:
+            score += float(meta.get("weight") or 0) * 1.5
+        except (TypeError, ValueError):
+            pass
+        scored.append((score, str(row["published_at"] or row["fetched_at"] or ""), {
+            "source": row["source"],
+            "external_id": row["external_id"],
+            "title": title,
+            "summary": summary,
+            "url": row["url"] or "",
+            "coin_tags": tags,
+            "topic_tags": topics,
+            "weight": meta.get("weight"),
+            "published_at": row["published_at"],
+            "fetched_at": row["fetched_at"],
+        }))
+    scored.sort(key=lambda x: (x[0], x[1]), reverse=True)
+    return [item for _s, _t, item in scored[: max(1, int(limit))]]
+
+
+def _capture_local_charts(
+    conn: sqlite3.Connection,
+    config: Config,
+    pid: int,
+    post_row: Any,
+    *,
+    snapshot: Any = None,
+    market_fetcher: Any = None,
+    chart_renderer: Any = None,
+    warnings: Optional[List[str]] = None,
+    now: Any = None,
+) -> Optional[Dict[str, Any]]:
+    """用本地数据图卡片优先产出 2 张互补 PNG；成功返回结果 dict，失败返回 None 交给网页截图回退。"""
+    from . import charts as charts_mod
+
+    warn_list = warnings if warnings is not None else []
+    snap: Any = snapshot if isinstance(snapshot, dict) and snapshot else None
+    if snap is None and callable(market_fetcher):
+        try:
+            try:
+                candidate = market_fetcher(config)
+            except TypeError:
+                candidate = market_fetcher()  # type: ignore[call-arg]
+            if isinstance(candidate, dict) and candidate:
+                snap = candidate
+            else:
+                warn_list.append("本地数据图获取行情快照失败（返回为空，将回退网页截图）")
+                return None
+        except Exception as e:  # noqa: BLE001
+            warn_list.append(f"本地数据图获取行情快照失败（将回退网页截图）：{type(e).__name__}: {e}")
+            return None
+    if snap is None:
+        # 仅在显式注入 snapshot/chart_renderer 或 use_local_charts=True 且无 fetcher 时使用空快照
+        snap = {"fetched_at": now_iso(getattr(config, "tz", None)), "status": "error", "coins": {}, "errors": ["无行情快照"]}
+    outline: Any = None
+    try:
+        raw_outline = _row_get(post_row, "outline_json")
+        if raw_outline:
+            outline = json.loads(raw_outline) if isinstance(raw_outline, str) else raw_outline
+    except (ValueError, TypeError):
+        outline = None
+    materials = _chart_materials_for_post(conn, post_row)
+    try:
+        cards = charts_mod.plan_cards_for_post(post_row, snap, materials=materials, outline=outline)
+    except Exception as e:  # noqa: BLE001
+        warn_list.append(f"本地数据图规划失败（回退网页截图）：{type(e).__name__}: {e}")
+        return None
+    if len(cards) < MIN_CAPTURE_PATHS:
+        warn_list.append("本地数据图卡片不足 2 张，回退网页截图")
+        return None
+    post_date_safe = _safe_date(_row_get(post_row, "post_date"), config)
+    base_dir = Path(config.data_dir) / "captures" / post_date_safe
+    try:
+        base_dir.mkdir(parents=True, exist_ok=True)
+    except Exception as e:  # noqa: BLE001
+        warn_list.append(f"本地数据图目录创建失败（回退网页截图）：{e}")
+        return None
+    renderer = chart_renderer or charts_mod.render_html_to_png
+    paths: List[str] = []
+    reports: List[Dict[str, Any]] = []
+    local_errors: List[str] = []
+    for idx, card in enumerate(cards[:MAX_CAPTURE_TARGETS], start=1):
+        kind = re.sub(r"[^0-9A-Za-z_-]", "_", str(card.get("kind") or "chart")) or "chart"
+        out_path = base_dir / f"post_{pid}_{idx}_{kind}.png"
+        # 先渲染到临时文件，校验通过后再原子替换，避免渲染失败时误删已有合格旧图
+        tmp_path = out_path.with_name(out_path.name + ".rendering.png")
+        report: Dict[str, Any] = {
+            "kind": kind,
+            "label": card.get("title") or kind,
+            "source": "local_chart",
+            "captured": False,
+            "path": None,
+            "attempts": [f"local_chart:{kind}"],
+        }
+        try:
+            if tmp_path.exists():
+                tmp_path.unlink()
+        except OSError:
+            pass
+        try:
+            render_res = renderer(card.get("html") or "", str(tmp_path))
+        except Exception as e:  # noqa: BLE001
+            render_res = {"ok": False, "error": f"{type(e).__name__}: {e}"}
+        ok_render = True
+        if isinstance(render_res, dict):
+            ok_render = bool(render_res.get("ok"))
+            if not ok_render:
+                local_errors.append(f"卡片{idx}({kind})渲染失败：{render_res.get('error') or '未知错误'}")
+        elif render_res is False:
+            ok_render = False
+            local_errors.append(f"卡片{idx}({kind})渲染返回失败")
+        if ok_render:
+            valid, reason = _validate_capture_file(tmp_path, config)
+            if valid:
+                try:
+                    os.replace(str(tmp_path), str(out_path))
+                    stored = _stored_image_path(out_path, config)
+                    paths.append(stored)
+                    report["captured"] = True
+                    report["path"] = stored
+                except OSError as e:
+                    ok_render = False
+                    local_errors.append(f"卡片{idx}({kind})落盘失败：{type(e).__name__}: {e}")
+            else:
+                ok_render = False
+                local_errors.append(f"卡片{idx}({kind})未通过校验：{reason}")
+        if not ok_render:
+            try:
+                if tmp_path.exists():
+                    tmp_path.unlink()
+            except OSError:
+                pass
+        reports.append(report)
+    if len(paths) >= MIN_CAPTURE_PATHS:
+        try:
+            conn.execute(
+                "UPDATE posts SET image_paths_json = ?, updated_at = ? WHERE id = ?",
+                (json.dumps(paths, ensure_ascii=False), _now_str(now, config), pid),
+            )
+            conn.commit()
+        except Exception as e:  # noqa: BLE001
+            local_errors.append(f"写入 image_paths_json 失败：{type(e).__name__}: {e}")
+            try:
+                conn.rollback()
+            except Exception:  # noqa: BLE001
+                pass
+            return None
+        return {
+            "ok": True,
+            "post_id": pid,
+            "status": "ok",
+            "paths": paths,
+            "errors": [],
+            "warnings": list(warn_list),
+            "targets": reports,
+            "local_charts": True,
+        }
+    for e in local_errors:
+        warn_list.append(f"{e}（回退网页截图）")
+    return None
+
+
 def stop_chrome(
     config: Optional[Config],
     *,
@@ -1215,6 +1446,10 @@ def capture_for_post(
     chrome_stopper: Optional[Callable[..., Any]] = None,
     chrome_launcher: Optional[Callable[..., Any]] = None,
     now: Any = None,
+    market_fetcher: Optional[Callable[..., Any]] = None,
+    snapshot: Any = None,
+    chart_renderer: Optional[Callable[..., Any]] = None,
+    use_local_charts: Optional[bool] = None,
 ) -> Dict[str, Any]:
     """为指定帖子自动截取 2 张公开配图并写入 posts.image_paths_json。
 
@@ -1277,6 +1512,29 @@ def capture_for_post(
         return _fail([f"读取帖子失败：{type(e).__name__}: {e}"], "自动截图失败：读取帖子失败")
     if post_row is None:
         return _fail([f"帖子不存在：{post_id}"], "自动截图失败：帖子不存在")
+
+    # 优先尝试本地数据图卡片（纯离线 HTML -> headless PNG），不依赖 Chrome/CDP；
+    # 只有调用方提供了 snapshot / market_fetcher / chart_renderer（或显式开启）才启用，
+    # 旧调用方（如离线单测直接调用）保持原有网页截图路径不变。
+    local_enabled = (
+        bool(use_local_charts)
+        if use_local_charts is not None
+        else (snapshot is not None or market_fetcher is not None or chart_renderer is not None)
+    )
+    if local_enabled and _is_truthy_flag(getattr(config, "capture_local_charts", "1")):
+        local_res = _capture_local_charts(
+            conn, config, pid, post_row,
+            snapshot=snapshot, market_fetcher=market_fetcher,
+            chart_renderer=chart_renderer, warnings=warnings, now=now,
+        )
+        if local_res is not None:
+            step_status = "warn" if local_res.get("warnings") else "ok"
+            step_summary = f"本地数据图 {len(local_res.get('paths') or [])}/2 张"
+            step_id = _record_step(step_status, step_summary, None)
+            local_res["status"] = step_status
+            local_res["step_id"] = step_id
+            local_res["errors"] = list(errors)
+            return local_res
 
     try:
         targets = select_capture_targets(conn, post_row)
@@ -1482,5 +1740,6 @@ __all__ = [
     "stop_chrome",
     "ensure_chrome",
     "build_capture_script",
+    "default_market_fetcher",
     "capture_for_post",
 ]

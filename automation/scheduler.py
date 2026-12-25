@@ -45,13 +45,22 @@ from . import pipeline as pipeline_mod
 from . import publisher as publisher_mod
 from . import replies as replies_mod
 from . import tg_bot as tg_bot_mod
-from .config import Config, get_tz, now_iso, parse_datetime, to_iso
+from .config import (
+    Config,
+    get_tz,
+    now_iso,
+    parse_datetime,
+    setup_file_logging,
+    to_iso,
+)
 
 logger = logging.getLogger(__name__)
 
 HEARTBEAT_CHECK = "scheduler_heartbeat"
 LOCK_KEY = "scheduler_lock_until"
-DEFAULT_LEASE_SEC = 900
+# 长 prepare（LLM outline+draft+review 可达 800s+）后紧接 publish，900s 租约过于贴边；
+# 默认放宽到 1800s，并在长 tick 内按步骤续租。
+DEFAULT_LEASE_SEC = 1800
 DEFAULT_INTERVAL_SEC = 60
 
 INTERVAL_TASKS: Dict[str, int] = {
@@ -69,6 +78,7 @@ DIGEST_AFTER_MIN = 22 * 60 + 15  # 22:15
 MORNING_REPORT_AFTER_MIN = 8 * 60  # 08:00
 PLAN_AFTER_QUIET_END_MIN = 15
 PLAN_RETRY_COOLDOWN_SEC = 30 * 60  # 排期失败后冷却 30 分钟再自动重试
+COLLECT_RETRY_COOLDOWN_SEC = 15 * 60  # collect 失败后冷却 15 分钟再重试，不占满 90 分钟周期
 
 
 # ---------------------------------------------------------------------------
@@ -94,12 +104,18 @@ def _row_get(row: Any, key: str, default: Any = None) -> Any:
         return default
 
 
+def _wall_now(config: Optional[Config]) -> datetime:
+    """当前真实时钟（测试可 patch 此函数模拟 tick 内的时钟推进）。"""
+    tz_name = getattr(config, "tz", None) if config is not None else None
+    return datetime.now(get_tz(tz_name))
+
+
 def _now_dt(now: Any, config: Optional[Config]) -> datetime:
     tz_name = getattr(config, "tz", None) if config is not None else None
     if now is None:
-        return datetime.now(get_tz(tz_name))
+        return _wall_now(config)
     dt = parse_datetime(now, tz_name)
-    return dt if dt is not None else datetime.now(get_tz(tz_name))
+    return dt if dt is not None else _wall_now(config)
 
 
 def _iso(dt: datetime, config: Optional[Config]) -> str:
@@ -167,6 +183,31 @@ def _release_lock(conn: sqlite3.Connection, now_s: str) -> None:
             pass
 
 
+def _renew_lock(
+    conn: sqlite3.Connection,
+    config: Config,
+    lease_sec: int,
+    now_dt: Optional[datetime] = None,
+) -> Optional[str]:
+    """把租约截止时间从当前时刻起重新延长 lease_sec 秒（长 tick 步骤间续租）。"""
+    try:
+        base_dt = now_dt if now_dt is not None else _wall_now(config)
+        tz_name = getattr(config, "tz", None)
+        until = to_iso(base_dt + timedelta(seconds=max(1, int(lease_sec))), tz_name) or _iso(base_dt, config)
+        conn.execute(
+            "UPDATE settings SET value = ?, updated_at = ? WHERE key = ?",
+            (until, _iso(base_dt, config), LOCK_KEY),
+        )
+        conn.commit()
+        return until
+    except Exception:  # noqa: BLE001
+        try:
+            conn.rollback()
+        except Exception:  # noqa: BLE001
+            pass
+        return None
+
+
 # ---------------------------------------------------------------------------
 # 各任务到期判定
 # ---------------------------------------------------------------------------
@@ -186,6 +227,23 @@ def _interval_due(conn: sqlite3.Connection, task: str, interval_sec: int, now_dt
     if elapsed >= float(interval_sec):
         return True, f"elapsed={int(elapsed)}s"
     return False, f"not_due（{int(elapsed)}s / {int(interval_sec)}s）"
+
+
+def _collect_due(conn: sqlite3.Connection, now_dt: datetime) -> Tuple[bool, str]:
+    """collect 到期判定：失败后按 15 分钟冷却重试，不占用完整 90 分钟周期。"""
+    is_due, reason = _interval_due(conn, "collect", INTERVAL_TASKS["collect"], now_dt)
+    if not is_due:
+        return is_due, reason
+    err_raw = dbmod.get_setting(conn, "last_collect_error_at") or ""
+    err_dt = parse_datetime(err_raw) if err_raw else None
+    if err_dt is not None:
+        try:
+            elapsed_err = (now_dt - err_dt).total_seconds()
+        except TypeError:
+            elapsed_err = COLLECT_RETRY_COOLDOWN_SEC
+        if 0 <= elapsed_err < COLLECT_RETRY_COOLDOWN_SEC:
+            return False, f"collect_retry_wait（{int(elapsed_err)}s / {COLLECT_RETRY_COOLDOWN_SEC}s）"
+    return True, reason
 
 
 def _plan_due(conn: sqlite3.Connection, config: Config, now_dt: datetime) -> Tuple[bool, str]:
@@ -235,11 +293,19 @@ def _select_prepare_post(conn: sqlite3.Connection, config: Config, now_dt: datet
     candidates: List[Tuple[datetime, int, sqlite3.Row]] = []
     deadline = now_dt + timedelta(minutes=PREPARE_LOOKAHEAD_MIN)
     for row in rows:
+        pid = int(row["id"])
+        # 自动重试用完/被判定不可自动重试的帖子不再被选中，避免告警说“不再重试”下一轮又跑
+        try:
+            exhausted = str(dbmod.get_setting(conn, _prepare_exhausted_key(pid), "") or "").strip()
+        except Exception:  # noqa: BLE001
+            exhausted = ""
+        if exhausted:
+            continue
         target = parse_datetime(_row_get(row, "target_at"), tz_name)
         if target is None:
             continue
         if target <= deadline:
-            candidates.append((target, int(row["id"]), row))
+            candidates.append((target, pid, row))
     if not candidates:
         return None
     candidates.sort(key=lambda x: (x[0], x[1]))
@@ -614,6 +680,11 @@ def _resolve_custom_steps(
 
 PREPARE_RETRY_MAX = 1
 PREPARE_RETRY_MIN_LEFT_MIN = 10
+PREPARE_RETRY_EXHAUSTED_PREFIX = "prepare_retry_exhausted:"
+
+
+def _prepare_exhausted_key(pid: Any) -> str:
+    return f"{PREPARE_RETRY_EXHAUSTED_PREFIX}{int(pid)}"
 
 
 def _prepare_failure_reason(res: Mapping[str, Any]) -> str:
@@ -683,27 +754,40 @@ def _handle_prepare_failure(
                 (target_dt - now_dt).total_seconds() / 60.0 if target_dt is not None else 0.0
             )
             retry_key = f"prepare_retry_count:{pid}"
+            exhausted_key = _prepare_exhausted_key(pid)
             try:
                 retry_count = int(str(dbmod.get_setting(conn, retry_key, "0") or "0").strip() or 0)
             except (TypeError, ValueError):
                 retry_count = 0
             status_now = str(_row_get(row, "status") or "") if row is not None else ""
-            if (
+            # status_now 为 planned 时也必须计入重试次数：否则 prepare 早期报错（状态还没变）
+            # 会每 2 分钟被反复选中，且告警说“不再自动重试”却下一轮又跑。
+            can_retry = (
                 minutes_left > PREPARE_RETRY_MIN_LEFT_MIN
                 and retry_count < PREPARE_RETRY_MAX
-                and status_now in ("outlined", "drafted")
-            ):
+                and status_now in ("planned", "outlined", "drafted")
+            )
+            if can_retry:
                 dbmod.set_setting(conn, retry_key, str(retry_count + 1))
-                conn.execute(
-                    "UPDATE posts SET status = 'planned', updated_at = ? WHERE id = ?",
-                    (now_s, pid),
-                )
-                conn.commit()
+                dbmod.set_setting(conn, exhausted_key, "")
+                if status_now != "planned":
+                    conn.execute(
+                        "UPDATE posts SET status = 'planned', updated_at = ? WHERE id = ?",
+                        (now_s, pid),
+                    )
+                    conn.commit()
+                    retry_note = "\n已重置为 planned，下次 tick 自动重试 1 次（仅 1 次，避免烧额度）。"
+                else:
+                    retry_note = "\n下次 tick 自动重试 1 次（仅 1 次，避免烧额度）。"
                 retried = True
-                retry_note = "\n已重置为 planned，下次 tick 自动重试 1 次（仅 1 次，避免烧额度）。"
             elif retry_count >= PREPARE_RETRY_MAX:
-                retry_note = "\n该帖已用过 1 次自动重试，不再自动重试。"
+                # 标记“自动重试已用尽”：_select_prepare_post 不再选中，与告警文案保持一致。
+                dbmod.set_setting(conn, exhausted_key, now_s)
+                retry_note = "\n该帖已用过 1 次自动重试，不再自动重试（可手动 reset 后重跑）。"
             else:
+                if status_now == "planned":
+                    # 距 target_at 不足 10 分钟等不可自动重试情形：同样停止自动选中
+                    dbmod.set_setting(conn, exhausted_key, now_s)
                 retry_note = "\n距 target_at 不足 10 分钟或状态不可自动重试，请人工处理。"
         except Exception:  # noqa: BLE001
             retried = False
@@ -747,6 +831,7 @@ def _call_capture_fn(
     now_s: str,
     *,
     keep_chrome: bool = False,
+    market_fetcher: Optional[Callable[..., Any]] = None,
 ) -> Any:
     """调用截图回调：兼容 capture_for_post / (conn, config, **ctx) / (post_id) 等写法。"""
     try:
@@ -773,6 +858,8 @@ def _call_capture_fn(
     consumed = {p.name for p in positional[: len(args)]}
     kwargs: Dict[str, Any] = {}
     extras = {"post_id": int(post_id), "now": now_s, "keep_chrome": bool(keep_chrome)}
+    if market_fetcher is not None:
+        extras["market_fetcher"] = market_fetcher
     for key, value in extras.items():
         if key in consumed:
             continue
@@ -816,13 +903,19 @@ def tick(
     **step_aliases: Any,
 ) -> Dict[str, Any]:
     """运行一次调度心跳。返回 {status, now, dry_run, executed, due, results, skipped, errors, heartbeat_id}。"""
+    try:
+        setup_file_logging(config, "automation")
+    except Exception:  # noqa: BLE001
+        pass
     now_dt = _now_dt(now, config)
     now_s = _iso(now_dt, config)
     tz_name = getattr(config, "tz", None)
+    logger.info("tick 开始：now=%s dry_run=%s lease=%ss", now_s, bool(dry_run), lease_sec)
 
     # 1) 租约锁
     acquired, lock_until, prev_lock = _acquire_lock(conn, now_dt, lease_sec, now_s, tz_name)
     if not acquired:
+        logger.info("tick 跳过：scheduler_locked（lock_until=%s）", lock_until or "-")
         heartbeat_id = None
         try:
             heartbeat_id = dbmod.record_health(
@@ -896,6 +989,19 @@ def tick(
     errors: List[str] = []
     heartbeat_id: Optional[int] = None
 
+    def _renew_lease() -> None:
+        """长 tick 中每个任务结束后续租，避免 prepare 800s+ 后租约到期被并发抢占。"""
+        try:
+            base_dt = _wall_now(config) if now is None else now_dt
+            _renew_lock(conn, config, lease_sec, base_dt)
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _fresh_now_values() -> Tuple[datetime, str]:
+        """发布/截图前重新取当前时间，不沿用 tick 入口的 now_s（长 prepare 后可能偏差 10+ 分钟）。"""
+        fresh_dt = _wall_now(config) if now is None else now_dt
+        return fresh_dt, _iso(fresh_dt, config)
+
     def _decide_and_run(task: str, extra_ctx: Optional[Dict[str, Any]] = None) -> None:
         nonlocal heartbeat_id
         fn = custom.get(task) or _DEFAULT_STEPS[task]
@@ -905,6 +1011,8 @@ def tick(
         if dry_run:
             return
         executed.append(task)
+        task_started = time.monotonic()
+        logger.info("任务开始：%s", task)
         try:
             res = _call_step(fn, conn, config, extras)
         except Exception as e:  # noqa: BLE001
@@ -915,6 +1023,11 @@ def tick(
             res = {"status": "ok", "result": res}
         results[task] = res
         step_status = str(res.get("status") or "").strip().lower()
+        logger.info(
+            "任务结束：%s status=%s 耗时=%.1fs",
+            task, step_status or "-", time.monotonic() - task_started,
+        )
+        _renew_lease()
         if task == "prepare":
             try:
                 _handle_prepare_failure(
@@ -922,6 +1035,16 @@ def tick(
                 )
             except Exception as e:  # noqa: BLE001
                 logger.warning("处理 prepare 失败告警异常：%s", e)
+            if step_status == "ok":
+                try:
+                    pid_val = res.get("post_id")
+                    if pid_val is None and extra_ctx:
+                        pid_val = extra_ctx.get("post_id")
+                    if pid_val is not None:
+                        dbmod.set_setting(conn, f"prepare_retry_count:{int(pid_val)}", "0")
+                        dbmod.set_setting(conn, _prepare_exhausted_key(pid_val), "")
+                except Exception:  # noqa: BLE001
+                    pass
         try:
             if task == "plan" and step_status == "error":
                 # 排期失败（常见：LLM 网关没起来/网络抖动）：不写 last_run_plan，
@@ -942,15 +1065,26 @@ def tick(
                     cooldown_sec=PLAN_RETRY_COOLDOWN_SEC,
                     now=now_s,
                 )
+            elif task == "collect" and step_status == "error":
+                # collect 失败（代理/网络抖动）：不写 last_run_collect，不占满 90 分钟周期；
+                # 记录失败时刻，冷却 COLLECT_RETRY_COOLDOWN_SEC 后自动重试。
+                dbmod.set_setting(conn, "last_collect_error_at", now_s)
+                err_msg = str(res.get("error") or res.get("errors") or "未知错误")
+                logger.warning("collect 失败（%d 分钟后重试）：%s", COLLECT_RETRY_COOLDOWN_SEC // 60, err_msg[:300])
             else:
                 dbmod.set_setting(conn, f"last_run_{task}", now_s)
+                if task == "collect":
+                    dbmod.set_setting(conn, "last_collect_error_at", "")
         except Exception:  # noqa: BLE001
             pass
 
     try:
         # --- 定时区间任务 --------------------------------------------------
         for task in ("health", "collect", "metrics"):
-            is_due, reason = _interval_due(conn, task, INTERVAL_TASKS[task], now_dt)
+            if task == "collect":
+                is_due, reason = _collect_due(conn, now_dt)
+            else:
+                is_due, reason = _interval_due(conn, task, INTERVAL_TASKS[task], now_dt)
             if is_due:
                 due.append(task)
                 _decide_and_run(task)
@@ -1006,14 +1140,24 @@ def tick(
                     pid = int(row["id"])
                     extras = dict(base_extras)
                     extras["post_id"] = pid
+                    # 长 prepare 可能刚跑完 10+ 分钟：发布前重新取当前时间，不沿用 tick 入口的 now_s
+                    fresh_dt, fresh_s = _fresh_now_values()
+                    extras["now"] = fresh_s
+                    extras["now_dt"] = fresh_dt
                     # 到期 ready 帖需要配图但没有路径：先自动截图（至少 2 张），
                     # 截图期间 keep_chrome=True（发布紧接着还要用 Chrome），
                     # 不足 2 张 / 失败则跳过本次发布并告警。
                     if capture_mod.needs_auto_capture(row, config):
                         cap_fn = capture_fn if capture_fn is not None else capture_mod.capture_for_post
                         try:
+                            logger.info("自动截图开始：post #%s", pid)
                             cap_res = _call_capture_fn(
-                                cap_fn, conn, config, pid, now_s, keep_chrome=True
+                                cap_fn, conn, config, pid, fresh_s, keep_chrome=True,
+                                market_fetcher=(
+                                    market_fetcher
+                                    if market_fetcher is not None
+                                    else (capture_mod.default_market_fetcher if capture_fn is None else None)
+                                ),
                             )
                         except Exception as e:  # noqa: BLE001
                             cap_res = {
@@ -1066,7 +1210,7 @@ def tick(
                                     title=f"自动截图失败，已跳过发布：post #{pid}",
                                     body=f"post_id={pid}；{err_msg}",
                                     channel="telegram",
-                                    now=now_s,
+                                    now=fresh_s,
                                 )
                             except Exception as e:  # noqa: BLE001
                                 logger.warning("写入截图失败告警异常：%s", e)
@@ -1083,7 +1227,13 @@ def tick(
                     if not publish_started:
                         executed.append("publish")
                         publish_started = True
+                    # 截图可能耗时 1–2 分钟：调用 publish 前再次刷新当前时间
+                    fresh_dt, fresh_s = _fresh_now_values()
+                    extras["now"] = fresh_s
+                    extras["now_dt"] = fresh_dt
+                    _renew_lease()
                     try:
+                        logger.info("发布开始：post #%s now=%s", pid, extras.get("now"))
                         res = _call_step(fn, conn, config, extras)
                     except Exception as e:  # noqa: BLE001
                         res = {"status": "error", "post_id": pid,
@@ -1091,7 +1241,12 @@ def tick(
                         errors.append(f"publish#{pid}: {type(e).__name__}: {e}")
                     if not isinstance(res, dict):
                         res = {"status": "ok", "result": res}
+                    logger.info(
+                        "发布结束：post #%s status=%s actual_at=%s",
+                        pid, res.get("status"), res.get("actual_at"),
+                    )
                     pub_items.append(res)
+                    _renew_lease()
 
                 # 截图时保留了 Chrome（供紧接着的发布使用）；循环结束后统一收尾关闭，
                 # 避免发布被门禁拦截（未真正执行发布）时 Chrome 常驻。关闭脚本幂等。
@@ -1138,7 +1293,7 @@ def tick(
                         "blocked": blocked,
                     }
                 try:
-                    dbmod.set_setting(conn, "last_run_publish", now_s)
+                    dbmod.set_setting(conn, "last_run_publish", _fresh_now_values()[1])
                 except Exception:  # noqa: BLE001
                     pass
         else:
@@ -1204,8 +1359,13 @@ def tick(
         except Exception:  # noqa: BLE001
             heartbeat_id = None
 
+    final_status = "warn" if errors else "ok"
+    logger.info(
+        "tick 结束：status=%s due=%s executed=%s errors=%d",
+        final_status, due, executed, len(errors),
+    )
     return {
-        "status": "warn" if errors else "ok",
+        "status": final_status,
         "now": now_s,
         "dry_run": bool(dry_run),
         "executed": executed,
@@ -1233,6 +1393,11 @@ def run_loop(
 ) -> int:
     """前台常驻循环：每隔 interval_sec 调一次 tick（Ctrl+C 退出）。"""
     config.ensure_dirs()
+    try:
+        setup_file_logging(config, "automation")
+    except Exception:  # noqa: BLE001
+        pass
+    logger.info("run_loop 启动：interval=%ss max_iterations=%s", interval_sec, max_iterations)
     conn = dbmod.init_db(config.db_path)
     llm_client = llm
     if llm_client is None:
@@ -1271,6 +1436,7 @@ def run_loop(
                 sleep(delay)
     except KeyboardInterrupt:
         print("[scheduler] 已停止", flush=True)
+        logger.info("run_loop 已停止（Ctrl+C）")
     finally:
         try:
             conn.close()

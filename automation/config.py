@@ -7,10 +7,12 @@
 
 from __future__ import annotations
 
+import logging
 import os
 import re
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone, tzinfo
+from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from typing import Dict, Mapping, Optional, Union
 
@@ -243,6 +245,8 @@ class Config:
     capture_enabled: str = "1"
     capture_owner: str = "claude"
     capture_auto_stop_chrome: str = "1"
+    # 阶段 7：优先用本地数据图卡片（HTML -> headless PNG），失败再回退网页截图
+    capture_local_charts: str = "1"
 
     def __post_init__(self) -> None:
         self.root_dir = Path(self.root_dir)
@@ -310,6 +314,9 @@ def build_config(
     capture_auto_stop_chrome = (
         _first_env(env_map, ("OKX_CAPTURE_AUTO_STOP_CHROME",), "1") or "1"
     )
+    capture_local_charts = (
+        _first_env(env_map, ("OKX_CAPTURE_LOCAL_CHARTS",), "1") or "1"
+    )
 
     return Config(
         root_dir=root,
@@ -336,6 +343,7 @@ def build_config(
         capture_enabled=capture_enabled,
         capture_owner=capture_owner,
         capture_auto_stop_chrome=capture_auto_stop_chrome,
+        capture_local_charts=capture_local_charts,
     )
 
 
@@ -370,3 +378,93 @@ def sync_orbit_env(cfg: Config) -> None:
     current = os.environ.get("OKX_PROXY")
     if current is None or str(current).strip() == "":
         os.environ["OKX_PROXY"] = cfg.okx_proxy or ""
+
+
+# ---------------------------------------------------------------------------
+# 文件日志（轮转）
+# ---------------------------------------------------------------------------
+
+_FILE_HANDLER_MARK = "_okx_rotating_file_handler"
+DEFAULT_LOG_MAX_BYTES = 5 * 1024 * 1024  # 5MB
+DEFAULT_LOG_BACKUP_COUNT = 5
+
+
+class _AutoCloseRotatingFileHandler(RotatingFileHandler):
+    """RotatingFileHandler 变体：每次写入后关闭文件句柄。
+
+    后台 tick / tg-bot 日志量很低，关句柄不影响性能；好处是 Windows 下不会长期占用
+    日志文件（轮转/清理/测试临时目录删除都不会被锁）。
+    """
+
+    def __init__(self, *args, **kwargs):
+        kwargs.setdefault("delay", True)
+        super().__init__(*args, **kwargs)
+
+    def emit(self, record: logging.LogRecord) -> None:
+        try:
+            super().emit(record)
+        except Exception:  # noqa: BLE001
+            pass
+        finally:
+            try:
+                self.acquire()
+                try:
+                    if self.stream is not None:
+                        try:
+                            self.stream.close()
+                        finally:
+                            self.stream = None
+                finally:
+                    self.release()
+            except Exception:  # noqa: BLE001
+                pass
+
+    def handleError(self, record: logging.LogRecord) -> None:
+        # 日志文件暂时不可写（如目录被清理）时静默跳过，避免 stderr 刷 "--- Logging error ---"
+        return
+
+
+def setup_file_logging(
+    config: Optional[Config],
+    name: str = "automation",
+    *,
+    max_bytes: int = DEFAULT_LOG_MAX_BYTES,
+    backup_count: int = DEFAULT_LOG_BACKUP_COUNT,
+    level: int = logging.INFO,
+) -> Optional[logging.Handler]:
+    """为指定 logger 配置轮转文件日志（logs/<name>.log，UTF-8，5MB × 5，幂等）。
+
+    返回挂上的 handler；配置失败返回 None（日志不可用不应影响主流程）。
+    重复调用会替换旧的文件 handler，不会叠加重复写同一行。
+    """
+    if config is None:
+        return None
+    try:
+        log_dir = Path(getattr(config, "log_dir", None) or (Path(config.root_dir) / "logs"))
+        log_dir.mkdir(parents=True, exist_ok=True)
+        log_path = log_dir / f"{name}.log"
+        target_logger = logging.getLogger(name)
+        for old in list(target_logger.handlers):
+            if getattr(old, _FILE_HANDLER_MARK, False):
+                target_logger.removeHandler(old)
+                try:
+                    old.close()
+                except Exception:  # noqa: BLE001
+                    pass
+        handler = _AutoCloseRotatingFileHandler(
+            str(log_path),
+            maxBytes=int(max_bytes),
+            backupCount=int(backup_count),
+            encoding="utf-8",
+        )
+        handler.setFormatter(
+            logging.Formatter("%(asctime)s [%(levelname)s] %(name)s: %(message)s")
+        )
+        handler.setLevel(level)
+        setattr(handler, _FILE_HANDLER_MARK, True)
+        target_logger.addHandler(handler)
+        if target_logger.level == logging.NOTSET or target_logger.level > level:
+            target_logger.setLevel(level)
+        return handler
+    except Exception:  # noqa: BLE001
+        return None
