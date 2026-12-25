@@ -10,7 +10,7 @@ import tempfile
 import unittest
 import zlib
 from contextlib import contextmanager
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -1534,14 +1534,18 @@ class TestCommentBatchButtons(unittest.TestCase):
 class TestTodayViewButtonsAndFormatting(unittest.TestCase):
     def test_today_reply_has_view_buttons_and_post_detail(self):
         with temp_env() as (root, cfg, conn):
-            today = datetime.now().strftime("%Y-%m-%d")
+            now = datetime.now()
+            today = now.strftime("%Y-%m-%d")
+            # 目标时间用相对时间，保证任何时刻跑测试时 planned/ready 都还没过点
+            future1 = (now + timedelta(hours=2)).strftime("%Y-%m-%dT%H:%M:%S+08:00")
+            future2 = (now + timedelta(hours=3)).strftime("%Y-%m-%dT%H:%M:%S+08:00")
             p1 = insert_post(
                 conn, post_date=today, status="planned",
-                target_at=f"{today}T09:30:00+08:00", summary="第一篇计划 A < B & C",
+                target_at=future1, summary="第一篇计划 A < B & C",
             )
             p2 = insert_post(
                 conn, post_date=today, status="ready",
-                target_at=f"{today}T11:05:00+08:00", summary="第二篇待发",
+                target_at=future2, summary="第二篇待发",
                 final_text="这是第二篇完整正文。\n\n⚠️ 个人观点，不构成投资建议，盈亏自负。",
                 has_images=1, image_paths_json='["a.png", "b.png"]',
             )
@@ -1556,6 +1560,12 @@ class TestTodayViewButtonsAndFormatting(unittest.TestCase):
             self.assertIn(f"今日 {today}", text)
             self.assertIn("已排期（2）", text)
             self.assertIn("已发布（1）", text)
+            # 每条都要带发帖时间 + 成功/失败结果，不能只有标题/摘要
+            self.assertIn("⏳ 待发", text)
+            self.assertIn("发帖时间：待发（计划", text)
+            self.assertIn("✅ 成功", text)
+            self.assertIn("发帖时间：08:00 已发出（成功）", text)
+            self.assertIn("失败/未发出（0）", text)
             self.assertIn("第一篇计划 A &lt; B &amp; C", text)
             self.assertIn("第二篇待发", text)
             self.assertIn("第三篇已发", text)
@@ -1576,6 +1586,7 @@ class TestTodayViewButtonsAndFormatting(unittest.TestCase):
             self.assertEqual(getattr(d1, "parse_mode", None), "HTML")
             self.assertIn(f"帖子 #{p1}", d1)
             self.assertIn("已排期", d1)
+            self.assertIn("结果：⏳ 待发", d1)
             self.assertIn("正文尚未生成", d1)
             self.assertIn("第一篇计划 A &lt; B &amp; C", d1)
             back_btns = [b for row in d1.reply_markup["inline_keyboard"] for b in row]
@@ -1592,11 +1603,57 @@ class TestTodayViewButtonsAndFormatting(unittest.TestCase):
             self.assertIn("已发正文内容", d3)
             self.assertIn("C-PUB-1", d3)
             self.assertIn("已发布", d3)
+            self.assertIn("结果：✅ 成功", d3)
 
             # 返回今日列表按钮
             back = tg_bot_mod._handle_callback_query(conn, cfg, "today:show")
             self.assertIn("已排期（2）", str(back))
             self.assertTrue(back.reply_markup["inline_keyboard"])
+
+    def test_today_reply_marks_failed_and_overdue_posts_with_time_and_reason(self):
+        with temp_env() as (root, cfg, conn):
+            now = datetime.now()
+            today = now.strftime("%Y-%m-%d")
+            past = (now - timedelta(hours=2)).strftime("%Y-%m-%dT%H:%M:%S+08:00")
+            p_overdue = insert_post(
+                conn, post_date=today, status="reviewed",
+                target_at=past, summary="卡在门禁的一篇",
+                last_error="话题线上校验未通过（疑似已下架）：123 话题",
+            )
+            p_failed = insert_post(
+                conn, post_date=today, status="failed",
+                target_at=past, summary="发布报错的一篇",
+                last_error="publish 接口返回 500",
+            )
+            p_skipped = insert_post(
+                conn, post_date=today, status="skipped",
+                target_at=past, summary="被跳过的一篇",
+            )
+            reply = tg_bot_mod._route_message(conn, cfg, "/today")
+            text = str(reply)
+            self.assertIn("已排期（0）", text)
+            self.assertIn("已发布（0）", text)
+            self.assertIn("失败/未发出（3）", text)
+            self.assertIn("❌ 未发出", text)
+            self.assertIn("发帖时间：无（未发出；计划", text)
+            self.assertIn("原因：话题线上校验未通过", text)
+            self.assertIn("❌ 失败", text)
+            self.assertIn("原因：publish 接口返回 500", text)
+            self.assertIn("⏭️ 已跳过", text)
+            kb = reply.reply_markup["inline_keyboard"]
+            buttons = [b["callback_data"] for row in kb for b in row]
+            self.assertEqual(
+                buttons,
+                [f"post:view:{p_overdue}", f"post:view:{p_failed}", f"post:view:{p_skipped}"],
+            )
+
+            # 早报纯文本同样带发帖时间与成功/失败/原因
+            plain = tg_bot_mod._build_today_text(conn, cfg)
+            self.assertIn("失败/未发出（3）", plain)
+            self.assertIn("[❌ 未发出]", plain)
+            self.assertIn("发帖时间 无（未发出；计划", plain)
+            self.assertIn("原因：publish 接口返回 500", plain)
+            self.assertIn("[⏭️ 已跳过]", plain)
 
     def test_status_and_health_replies_use_html_layout(self):
         with temp_env() as (root, cfg, conn):

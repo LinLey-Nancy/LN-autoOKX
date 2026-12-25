@@ -7,6 +7,7 @@ import random
 import tempfile
 import unittest
 from contextlib import contextmanager
+from datetime import datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -946,6 +947,35 @@ class TestTgBotQA(unittest.TestCase):
             self.assertIn("浏览1234", summary)
             self.assertIn("最近告警", summary)
             self.assertIn("自动截图失败", summary)
+
+    def test_db_summary_lists_today_posts_with_time_and_result(self):
+        with temp_env() as (_root, cfg, conn):
+            now = datetime.now()
+            today = now.strftime("%Y-%m-%d")
+            past = (now - timedelta(hours=2)).strftime("%Y-%m-%dT%H:%M:%S+08:00")
+            actual = (now - timedelta(hours=2, minutes=-1)).strftime("%Y-%m-%dT%H:%M:%S+08:00")
+            future = (now + timedelta(hours=2)).strftime("%Y-%m-%dT%H:%M:%S+08:00")
+            insert_post(
+                conn, post_date=today, status="published", content_id="c-ok",
+                target_at=past, actual_at=actual, summary="早上那篇发成功的",
+            )
+            insert_post(
+                conn, post_date=today, status="reviewed",
+                target_at=past, summary="卡门禁没发出去的",
+                last_error="话题线上校验未通过（疑似已下架）：123 话题",
+            )
+            insert_post(
+                conn, post_date=today, status="planned",
+                target_at=future, summary="晚上待发的",
+            )
+            summary = tg_bot_mod._db_summary_for_llm(conn, cfg)
+            self.assertIn(f"今日帖子（{today}", summary)
+            # 今日列表每篇都带发帖时间与结果，不能只有标题/摘要
+            self.assertIn("成功（实际发帖", summary)
+            self.assertIn("未发出（计划", summary)
+            self.assertIn("原因：话题线上校验未通过", summary)
+            self.assertIn("待发（计划", summary)
+            self.assertIn("摘要=早上那篇发成功的", summary)
 
     def test_answer_free_text_isolates_question_and_uses_low_effort(self):
         with temp_env() as (_root, cfg, conn):

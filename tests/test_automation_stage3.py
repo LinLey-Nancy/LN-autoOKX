@@ -7,7 +7,7 @@ import subprocess
 import tempfile
 import unittest
 import urllib.error
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -779,10 +779,14 @@ class TestTgBot(unittest.TestCase):
         self.assertEqual(len(fake.sent), 1)
 
     def test_status_today_and_health_commands(self):
+        # 目标时间取“当前 + 1 小时”，保证任何时刻跑测试都还是待发（不会因已过计划时间被判未发出）
+        future_target = (
+            datetime.now(get_tz(self.cfg.tz)) + timedelta(hours=1)
+        ).strftime("%Y-%m-%dT%H:%M:%S")
         ready_id = self._insert_post(
             "ready", "待发标题",
             post_date=self.today,
-            target_at=f"{self.today}T14:00:00+08:00",
+            target_at=future_target,
         )
         published_id = self._insert_post(
             "published", "已发标题",
@@ -822,6 +826,11 @@ class TestTgBot(unittest.TestCase):
         self.assertIn(f"#{published_id}", today_text)
         self.assertIn("已发标题", today_text)
         self.assertIn("contentId=cid-1", today_text)
+        # 每条都带发帖时间与成功/失败结果
+        self.assertIn("⏳ 待发", today_text)
+        self.assertIn("发帖时间：待发（计划", today_text)
+        self.assertIn("✅ 成功", today_text)
+        self.assertIn("已发出（成功", today_text)
 
         health_runner = MagicMock(return_value={
             "status": "warn",

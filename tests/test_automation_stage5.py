@@ -1491,9 +1491,9 @@ class TestScheduler(unittest.TestCase):
             ).fetchone()
             self.assertIsNotNone(report)
             self.assertEqual(report["title"], "今日发帖安排 2026-12-25")
-            self.assertIn("[planned] 09:30 · 早盘盘面", report["body"])
-            self.assertIn("[ready] 10:30 · 数据解读帖", report["body"])
-            self.assertIn("[reviewed] 11:40 · 仍在审稿", report["body"])
+            self.assertIn("[⏳ 待发] 计划发帖时间 09:30 · 早盘盘面", report["body"])
+            self.assertIn("[⏳ 待发] 计划发帖时间 10:30 · 数据解读帖", report["body"])
+            self.assertIn("[⏳ 待发] 计划发帖时间 11:40 · 仍在审稿", report["body"])
             self.assertIn("登录态：❌", report["body"])
             self.assertEqual(report["channel"], "telegram")
 

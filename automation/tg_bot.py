@@ -17,7 +17,7 @@ import os
 import sqlite3
 import sys
 import time
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any, Callable, Dict, List, Mapping, Optional
 
 from . import db as dbmod
@@ -544,11 +544,48 @@ def _fmt_full_time(value: Any, tz_name: Optional[str]) -> str:
         return dt.strftime("%Y-%m-%d %H:%M")
 
 
+_TODAY_OVERDUE_GRACE_MIN = 10
+
+
+def _today_outcome(
+    post: Mapping[str, Any],
+    now_dt: datetime,
+    tz_name: Optional[str],
+) -> Dict[str, Any]:
+    """判定单篇帖子在「今日」列表里的结果：成功 / 失败 / 未发出 / 待发 / 已跳过。
+
+    - published → 成功；failed → 失败；skipped → 已跳过；publishing → 发布中；
+    - 其余未发布状态：计划时间已过超过宽限期（默认 10 分钟，避免把正在写稿/发布中的
+      帖子误判成失败）→ 未发出（失败），读过计划时间还没发出去；
+    - 还没到计划时间的 → 待发。
+    """
+    status = str(post.get("status") or "")
+    if status == "published":
+        return {"kind": "success", "emoji": "✅", "label": "成功"}
+    if status == "failed":
+        reason = _clip(str(post.get("last_error") or ""), 100) or "发布步骤失败"
+        return {"kind": "failed", "emoji": "❌", "label": "失败", "reason": reason}
+    if status == "skipped":
+        out: Dict[str, Any] = {"kind": "skipped", "emoji": "⏭️", "label": "已跳过"}
+        reason = _clip(str(post.get("last_error") or ""), 100)
+        if reason:
+            out["reason"] = reason
+        return out
+    if status == "publishing":
+        return {"kind": "pending", "emoji": "🚀", "label": "发布中"}
+    target = parse_datetime(post.get("target_at"), tz_name)
+    if target is not None and now_dt - target > timedelta(minutes=_TODAY_OVERDUE_GRACE_MIN):
+        reason = _clip(str(post.get("last_error") or ""), 100) or "已过计划时间仍未发出"
+        return {"kind": "failed", "emoji": "❌", "label": "未发出", "reason": reason}
+    return {"kind": "pending", "emoji": "⏳", "label": "待发"}
+
+
 def _today_groups(
     conn: sqlite3.Connection,
     config: Config,
     now_dt: Optional[datetime] = None,
 ) -> tuple:
+    """把今日帖子分成三组：(待发/已排期, 已发布成功, 失败/未发出/已跳过)。"""
     q = _queries()
     tz_name = getattr(config, "tz", None)
     if now_dt is None:
@@ -556,11 +593,27 @@ def _today_groups(
     today = now_dt.strftime("%Y-%m-%d")
     posts = q.list_posts(conn, date=today, limit=200)
     pending_statuses = set(q.PENDING_POST_STATUSES)
-    planned = [p for p in posts if p.get("status") in pending_statuses]
-    published = [p for p in posts if p.get("status") == "published"]
-    planned.sort(key=lambda p: (str(p.get("target_at") or p.get("actual_at") or ""), int(p.get("id") or 0)))
+    pending: List[Dict[str, Any]] = []
+    published: List[Dict[str, Any]] = []
+    failed: List[Dict[str, Any]] = []
+    for raw in posts:
+        status = str(raw.get("status") or "")
+        if status not in pending_statuses and status not in ("published", "failed", "skipped"):
+            continue
+        post = dict(raw)
+        outcome = _today_outcome(post, now_dt, tz_name)
+        post["_outcome"] = outcome
+        kind = outcome.get("kind")
+        if kind == "success":
+            published.append(post)
+        elif kind == "pending":
+            pending.append(post)
+        else:
+            failed.append(post)
+    pending.sort(key=lambda p: (str(p.get("target_at") or p.get("actual_at") or ""), int(p.get("id") or 0)))
     published.sort(key=lambda p: (str(p.get("actual_at") or p.get("target_at") or ""), int(p.get("id") or 0)))
-    return tz_name, today, planned, published
+    failed.sort(key=lambda p: (str(p.get("target_at") or p.get("actual_at") or ""), int(p.get("id") or 0)))
+    return tz_name, today, pending, published, failed
 
 
 def _build_today_text(
@@ -569,14 +622,26 @@ def _build_today_text(
     *,
     now_dt: Optional[datetime] = None,
 ) -> str:
-    tz_name, today, planned, published = _today_groups(conn, config, now_dt)
+    tz_name, today, pending, published, failed = _today_groups(conn, config, now_dt)
 
     def _line(post: Dict[str, Any]) -> str:
-        status = post.get("status")
-        when = post.get("actual_at") if status == "published" else (post.get("target_at") or post.get("actual_at"))
+        outcome = post.get("_outcome") or {}
+        kind = outcome.get("kind")
+        target = _fmt_hhmm(post.get("target_at"), tz_name)
+        emoji = outcome.get("emoji") or "•"
+        label = outcome.get("label") or str(post.get("status") or "")
+        if kind == "success":
+            when = f"发帖时间 {_fmt_hhmm(post.get('actual_at'), tz_name)}"
+            if post.get("target_at"):
+                when += f"（计划 {target}）"
+        elif kind in ("failed", "skipped"):
+            when = "发帖时间 无（未发出" + (f"；计划 {target}" if post.get("target_at") else "") + "）"
+        else:
+            when = f"计划发帖时间 {target}"
         summary = _clip(post.get("summary") or post.get("topic_title") or "（无摘要）", 40)
+        reason = f" · 原因：{outcome['reason']}" if outcome.get("reason") else ""
         suffix = f" · contentId={post.get('content_id')}" if post.get("content_id") else ""
-        return f"  #{post.get('id')} [{status}] {_fmt_hhmm(when, tz_name)} · {summary}{suffix}"
+        return f"  #{post.get('id')} [{emoji} {label}] {when} · {summary}{reason}{suffix}"
 
     def _append_plain(lines: List[str], items: List[Dict[str, Any]]) -> None:
         for k, p in enumerate(items):
@@ -584,15 +649,21 @@ def _build_today_text(
                 lines.append("  ────────────")
             lines.append(_line(p))
 
-    lines = [f"📅 今日 {today}", "━━━━━━━━━━━━", f"⏳ 已排期（{len(planned)}）："]
-    if planned:
-        _append_plain(lines, planned)
+    lines = [f"📅 今日 {today}", "━━━━━━━━━━━━", f"⏳ 已排期（{len(pending)}）："]
+    if pending:
+        _append_plain(lines, pending)
     else:
         lines.append("  （无）")
     lines.append("")
     lines.append(f"✅ 已发布（{len(published)}）：")
     if published:
         _append_plain(lines, published)
+    else:
+        lines.append("  （无）")
+    lines.append("")
+    lines.append(f"❌ 失败/未发出（{len(failed)}）：")
+    if failed:
+        _append_plain(lines, failed)
     else:
         lines.append("  （无）")
     return "\n".join(lines)
@@ -604,16 +675,33 @@ def _build_today_reply(
     *,
     now_dt: Optional[datetime] = None,
 ) -> Any:
-    """Bot 回复「今日」：HTML 分块排版 + 底部每个帖子一个「查看正文 N」按钮。"""
-    tz_name, today, planned, published = _today_groups(conn, config, now_dt)
-    ordered = [(p, "planned") for p in planned] + [(p, "published") for p in published]
+    """Bot 回复「今日」：HTML 分块排版；每篇带发帖时间与成功/失败，底部「查看正文」按钮。"""
+    tz_name, today, pending, published, failed = _today_groups(conn, config, now_dt)
+    ordered = (
+        [(p, "planned") for p in pending]
+        + [(p, "published") for p in published]
+        + [(p, "failed") for p in failed]
+    )
 
     def _block(idx: int, post: Dict[str, Any]) -> List[str]:
+        outcome = post.get("_outcome") or {}
+        kind = outcome.get("kind")
         status = str(post.get("status") or "")
-        label = _STATUS_LABEL.get(status, status)
-        when = post.get("actual_at") if status == "published" else (post.get("target_at") or post.get("actual_at"))
+        emoji = outcome.get("emoji") or _STATUS_EMOJI.get(status, "•")
+        label = outcome.get("label") or _STATUS_LABEL.get(status, status)
+        target_hhmm = _fmt_hhmm(post.get("target_at"), tz_name)
+        actual_hhmm = _fmt_hhmm(post.get("actual_at"), tz_name)
+        out = [f"<b>{idx} · {_esc(emoji)} {_esc(label)}</b>"]
+        plan_txt = f"；计划 {_esc(target_hhmm)}" if post.get("target_at") else ""
+        if kind == "success":
+            out.append(f"发帖时间：{_esc(actual_hhmm)} 已发出（成功{plan_txt}）")
+        elif kind in ("failed", "skipped"):
+            out.append(f"发帖时间：无（未发出{plan_txt}）")
+            if outcome.get("reason"):
+                out.append(f"原因：{_esc(outcome['reason'])}")
+        else:
+            out.append(f"发帖时间：待发（计划 {_esc(target_hhmm)}）")
         summary = _clip(post.get("summary") or post.get("topic_title") or "（无摘要）", 45)
-        out = [f"<b>{idx} · {_esc(_fmt_hhmm(when, tz_name))} · {_esc(label)}</b>"]
         out.append(f"摘要：{_esc(summary)}")
         if post.get("format_type"):
             out.append(f"格式：{_esc(_clip(post.get('format_type'), 30))}")
@@ -638,10 +726,13 @@ def _build_today_reply(
             lines.extend(_block(start_idx + k + 1, p))
 
     lines = [f"📅 <b>今日 {_esc(today)}</b>", "━━━━━━━━━━━━", ""]
-    _append_section(f"⏳ <b>已排期（{len(planned)}）</b>", planned, 0)
+    _append_section(f"⏳ <b>已排期（{len(pending)}）</b>", pending, 0)
     lines.append("")
     lines.append("━━━━━━━━━━━━")
-    _append_section(f"✅ <b>已发布（{len(published)}）</b>", published, len(planned))
+    _append_section(f"✅ <b>已发布（{len(published)}）</b>", published, len(pending))
+    lines.append("")
+    lines.append("━━━━━━━━━━━━")
+    _append_section(f"❌ <b>失败/未发出（{len(failed)}）</b>", failed, len(pending) + len(published))
 
     buttons: List[Dict[str, str]] = []
     for i, (p, _kind) in enumerate(ordered, 1):
@@ -666,10 +757,12 @@ def _build_post_detail(conn: sqlite3.Connection, config: Config, post_id: Any) -
     tz_name = getattr(config, "tz", None)
     status = str(post.get("status") or "")
     label = _STATUS_LABEL.get(status, status)
+    outcome = _today_outcome(post, datetime.now(get_tz(tz_name)), tz_name)
     lines = [
         f"📄 <b>帖子 #{pid}</b>",
         "━━━━━━━━━━━━",
         f"状态：<b>{_esc(label)}</b>（{_esc(status)}）",
+        f"结果：{_esc(outcome.get('emoji', ''))} {_esc(outcome.get('label', ''))}",
     ]
     if post.get("target_at"):
         lines.append(f"计划时间：{_esc(_fmt_full_time(post.get('target_at'), tz_name))}")
@@ -903,6 +996,61 @@ def _db_summary_for_llm(conn: sqlite3.Connection, config: Config) -> str:
                 for s in recent_steps[:3]
             )
         )
+
+    # 今日全部帖子：计划时间 / 实际发帖时间 / 成功还是失败
+    # （便于问「今天发了哪几篇、几点发的、发出去没有」，不能只给标题）
+    today_date = str(today.get("date") or "")
+    if today_date:
+        try:
+            today_rows = conn.execute(
+                "SELECT id, status, target_at, actual_at, format_type, summary, last_error, content_id "
+                "FROM posts WHERE post_date = ? "
+                "ORDER BY COALESCE(target_at, actual_at, created_at) ASC, id ASC",
+                (today_date,),
+            ).fetchall()
+        except Exception:  # noqa: BLE001
+            today_rows = []
+        if today_rows:
+            tz_name = getattr(config, "tz", None)
+            now_dt = datetime.now(get_tz(tz_name))
+            today_lines = []
+            for r in today_rows:
+                post = {
+                    k: _q_get(r, k)
+                    for k in ("id", "status", "target_at", "actual_at", "format_type",
+                              "summary", "last_error", "content_id")
+                }
+                outcome = _today_outcome(post, now_dt, tz_name)
+                kind = outcome.get("kind")
+                target_hhmm = _fmt_hhmm(post.get("target_at"), tz_name)
+                actual_hhmm = _fmt_hhmm(post.get("actual_at"), tz_name)
+                has_target = bool(post.get("target_at"))
+                if kind == "success":
+                    result = (
+                        f"成功（实际发帖 {actual_hhmm}"
+                        + (f"，计划 {target_hhmm}" if has_target else "")
+                        + "）"
+                    )
+                elif kind in ("failed", "skipped"):
+                    reason = _redact_for_llm(outcome.get("reason"), config, 60)
+                    result = (
+                        f"{outcome.get('label') or '失败'}（"
+                        + (f"计划 {target_hhmm}" if has_target else "未发出")
+                        + (f"，原因：{reason}" if reason else "")
+                        + "）"
+                    )
+                else:
+                    result = f"{outcome.get('label')}（计划 {target_hhmm}）"
+                today_lines.append(
+                    f"- #{post.get('id')} [{result}]"
+                    f"｜{_clip(post.get('format_type') or '', 30)}"
+                    + (f"｜摘要={_clip(post.get('summary') or '', 50)}" if post.get("summary") else "")
+                    + (f"｜contentId={post.get('content_id')}" if post.get("content_id") else "")
+                )
+            parts.append(
+                f"今日帖子（{today_date}，共 {len(today_rows)} 篇；方括号内为发帖结果与时间）：\n"
+                + "\n".join(today_lines)
+            )
 
     # 最近 5 篇帖子：状态 + 关键指标（便于问「今天发了哪几篇 / 哪篇数据好」）
     try:
