@@ -371,9 +371,27 @@ def _proc_error_text(res: Mapping[str, Any]) -> str:
 # 命令构造与登录态检查
 # ---------------------------------------------------------------------------
 
+def _row_has_key(row: Any, key: str) -> bool:
+    """安全判断行对象是否存在指定列（dict / sqlite3.Row / 其它行对象）。"""
+    if row is None:
+        return False
+    if isinstance(row, Mapping):
+        return key in row
+    try:
+        return key in row.keys()  # type: ignore[union-attr]
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def _resolve_plugin_file(post: Any, config: Config) -> Optional[str]:
-    """解析可选插件卡文件路径：优先显式字段，其次 drafts/plugin_prediction_<eventId>.json。"""
+    """解析可选插件卡文件路径：优先显式字段，其次 drafts/plugin_prediction_<eventId>.json。
+
+    注意：``plugin_file`` / ``plugin_path`` 不是 posts 表字段，仅在行对象确实带有该键时才读取，
+    避免访问不存在的列（兼容 dict / sqlite3.Row）。
+    """
     for key in ("plugin_file", "plugin_path"):
+        if not _row_has_key(post, key):
+            continue
         val = _row_get(post, key)
         if val and str(val).strip():
             rel = Path(str(val).strip())
@@ -615,6 +633,7 @@ def publish_post(
     now_dt = _now_dt(now, config)
     now_s = _iso(now_dt, config)
     checks: List[Dict[str, Any]] = []
+    gate_warnings: List[str] = []
     alerts_created = 0
     chrome_used = False
     attempted = False
@@ -661,6 +680,7 @@ def publish_post(
             "post_id": pid,
             "reason": reason,
             "errors": errors,
+            "warnings": list(gate_warnings),
             "checks": checks,
             "alerts_created": alerts_created,
             "checked_at": now_s,
@@ -756,14 +776,23 @@ def publish_post(
 
     # --- 门禁 6：配图校验 -------------------------------------------------
     image_paths = media_mod.parse_image_paths(post)
+    has_images_flag = _is_truthy(_row_get(post, "has_images"))
     if image_paths:
         img_res = media_mod.validate_images(image_paths, base_dir=config.root_dir)
         img_ok = bool(img_res.get("ok"))
         img_errs = list(img_res.get("errors") or [])
         if not _check("images", img_ok, f"{len(image_paths)} 张" + ("" if img_ok else "：" + "; ".join(img_errs))):
             return _block("image_invalid", "配图校验未通过：" + ("; ".join(img_errs) or "未知错误"))
+        if has_images_flag and len(image_paths) < 2:
+            gate_warnings.append(f"has_images=1 但只配了 {len(image_paths)} 张图（规范建议 2 张互补）")
+    elif has_images_flag:
+        _check("images", False, "has_images=1 但无配图")
+        return _block(
+            "images_missing",
+            "帖子标记需要配图（has_images=1）但未提供有效配图，拒绝按无配图发布（帖子保持 ready）",
+        )
     else:
-        _check("images", True, "无配图")
+        _check("images", True, "无配图（has_images=0）")
 
     # --- 门禁 7：登录态检查 -----------------------------------------------
     # 登录态检查（orbit whoami）与后续 dry-run / 发布都依赖 Agent Chrome（CDP 9333）。
@@ -819,7 +848,17 @@ def publish_post(
         if not _check("topic", alive, f"topic_id={topic_id_s} alive={alive}"):
             return _block("topic_dead", f"话题疑似已下架：{topic_id_s}（topic_info 校验未通过）")
     else:
-        _check("topic", True, "无话题")
+        topic_title_only = str(_row_get(post, "topic_title") or "").strip().lstrip("#").strip()
+        if topic_title_only:
+            _check(
+                "topic", True,
+                f"仅有 topic_title=「{topic_title_only}」（无 topic_id）：只传 --topic，activityKey 可能为空",
+            )
+            gate_warnings.append(
+                f"话题「{topic_title_only}」只有标题没有 topic_id：dry-run 可能无法校验 activityKey，建议补 topic_id"
+            )
+        else:
+            _check("topic", True, "无话题")
 
     # --- 门禁 9：dry-run 校验 activityKey ---------------------------------
     tmp_dir_obj: Optional[tempfile.TemporaryDirectory] = None
@@ -836,7 +875,7 @@ def publish_post(
             _check("dry_run", False, dry_detail)
             return _block("dry_run_failed", f"dry-run 校验失败：{dry_detail}")
         _check("dry_run", True, "dry-run 通过")
-        if topic_id_s:
+        if topic_id_s or str(_row_get(post, "topic_title") or "").strip():
             keys = extract_activity_keys(dry_res.get("output"))
             if not any(k.strip() for k in keys):
                 _check("activity_key", False, "dry-run 输出中 activityKey 为空")

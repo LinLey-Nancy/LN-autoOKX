@@ -68,6 +68,7 @@ PREPARE_LOOKAHEAD_MIN = 25
 DIGEST_AFTER_MIN = 22 * 60 + 15  # 22:15
 MORNING_REPORT_AFTER_MIN = 8 * 60  # 08:00
 PLAN_AFTER_QUIET_END_MIN = 15
+PLAN_RETRY_COOLDOWN_SEC = 30 * 60  # 排期失败后冷却 30 分钟再自动重试
 
 
 # ---------------------------------------------------------------------------
@@ -206,6 +207,16 @@ def _plan_due(conn: sqlite3.Connection, config: Config, now_dt: datetime) -> Tup
             last_local = last
         if last_local.strftime("%Y-%m-%d") == today:
             return False, "already_ran_today"
+    # 今天排期失败过：冷却期（默认 30 分钟）内不重试，过了就自动重试
+    err_raw = dbmod.get_setting(conn, "last_plan_error_at") or ""
+    err_dt = parse_datetime(err_raw) if err_raw else None
+    if err_dt is not None:
+        try:
+            elapsed_err = (now_dt - err_dt).total_seconds()
+        except TypeError:
+            elapsed_err = PLAN_RETRY_COOLDOWN_SEC
+        if 0 <= elapsed_err < PLAN_RETRY_COOLDOWN_SEC:
+            return False, f"plan_retry_wait（{int(elapsed_err)}s / {PLAN_RETRY_COOLDOWN_SEC}s）"
     row = conn.execute(
         "SELECT COUNT(*) AS c FROM posts WHERE post_date = ? "
         "AND status NOT IN ('skipped', 'failed', 'candidate')",
@@ -598,6 +609,133 @@ def _resolve_custom_steps(
 
 
 # ---------------------------------------------------------------------------
+# prepare 失败告警 / 受控重试
+# ---------------------------------------------------------------------------
+
+PREPARE_RETRY_MAX = 1
+PREPARE_RETRY_MIN_LEFT_MIN = 10
+
+
+def _prepare_failure_reason(res: Mapping[str, Any]) -> str:
+    """提取 prepare 失败的关键原因（post_id/status/错误/issues/截图失败）。"""
+    parts: List[str] = []
+    if res.get("error"):
+        parts.append(str(res.get("error"))[:200])
+    errors = res.get("errors") or []
+    if isinstance(errors, list) and errors:
+        parts.append("；".join(str(x)[:120] for x in errors[:3]))
+    issues = res.get("issues") or []
+    if isinstance(issues, list) and issues:
+        brief = []
+        for it in issues[:3]:
+            if isinstance(it, Mapping):
+                brief.append(f"[{it.get('type') or 'issue'}] {str(it.get('problem') or '')[:100]}")
+        if brief:
+            parts.append("审稿问题：" + "；".join(brief))
+    warnings = res.get("warnings") or []
+    if isinstance(warnings, list):
+        cap_warn = [str(w) for w in warnings if "截图" in str(w)]
+        if cap_warn:
+            parts.append(cap_warn[0][:200])
+    return "；".join(p for p in parts if p) or "未知原因"
+
+
+def _handle_prepare_failure(
+    conn: sqlite3.Connection,
+    config: Config,
+    now_dt: datetime,
+    now_s: str,
+    res: Mapping[str, Any],
+    extra_ctx: Optional[Mapping[str, Any]],
+) -> Dict[str, Any]:
+    """prepare 返回 warn/blocked/error 或截图失败时推一条简洁 TG 告警，并对瞬时 error 受控重试 1 次。"""
+    tz_name = getattr(config, "tz", None)
+    post_id = res.get("post_id")
+    if post_id is None and extra_ctx:
+        post_id = extra_ctx.get("post_id")
+    step_status = str(res.get("status") or "").strip().lower()
+    steps = res.get("steps") if isinstance(res.get("steps"), Mapping) else {}
+    capture_info = steps.get("capture") if isinstance(steps, Mapping) else None
+    cap_failed = bool(res.get("capture_failed"))
+    if isinstance(capture_info, Mapping) and capture_info.get("ok") is False:
+        cap_failed = True
+    if not cap_failed:
+        warnings = res.get("warnings") or []
+        if isinstance(warnings, list) and any("自动截图失败" in str(w) for w in warnings):
+            cap_failed = True
+
+    prep_failed = step_status in ("warn", "blocked", "error")
+    if not (prep_failed or cap_failed):
+        return {"alert": False, "retried": False}
+
+    post_status = res.get("post_status") or res.get("failed_step") or step_status
+    reason = _prepare_failure_reason(res) if prep_failed else "自动截图失败"
+    retried = False
+    retry_note = ""
+    if step_status == "error" and post_id not in (None, ""):
+        try:
+            pid = int(post_id)
+            row = conn.execute(
+                "SELECT status, target_at FROM posts WHERE id = ?", (pid,)
+            ).fetchone()
+            target_dt = parse_datetime(_row_get(row, "target_at"), tz_name) if row is not None else None
+            minutes_left = (
+                (target_dt - now_dt).total_seconds() / 60.0 if target_dt is not None else 0.0
+            )
+            retry_key = f"prepare_retry_count:{pid}"
+            try:
+                retry_count = int(str(dbmod.get_setting(conn, retry_key, "0") or "0").strip() or 0)
+            except (TypeError, ValueError):
+                retry_count = 0
+            status_now = str(_row_get(row, "status") or "") if row is not None else ""
+            if (
+                minutes_left > PREPARE_RETRY_MIN_LEFT_MIN
+                and retry_count < PREPARE_RETRY_MAX
+                and status_now in ("outlined", "drafted")
+            ):
+                dbmod.set_setting(conn, retry_key, str(retry_count + 1))
+                conn.execute(
+                    "UPDATE posts SET status = 'planned', updated_at = ? WHERE id = ?",
+                    (now_s, pid),
+                )
+                conn.commit()
+                retried = True
+                retry_note = "\n已重置为 planned，下次 tick 自动重试 1 次（仅 1 次，避免烧额度）。"
+            elif retry_count >= PREPARE_RETRY_MAX:
+                retry_note = "\n该帖已用过 1 次自动重试，不再自动重试。"
+            else:
+                retry_note = "\n距 target_at 不足 10 分钟或状态不可自动重试，请人工处理。"
+        except Exception:  # noqa: BLE001
+            retried = False
+
+    level = "error" if step_status == "error" else "warn"
+    title_kind = "自动截图失败" if (cap_failed and not prep_failed) else f"prepare 未通过（{step_status or 'warn'}）"
+    title = f"post #{post_id if post_id is not None else '?'} {title_kind}"
+    body = (
+        f"post_id={post_id if post_id is not None else '-'}\n"
+        f"状态：{post_status}\n"
+        f"原因：{reason[:400]}\n"
+        f"当前时间：{now_s}"
+        + retry_note
+        + f"\n可手动查看/重跑：python -m automation prepare {post_id if post_id is not None else '<post_id>'}"
+    )
+    try:
+        dbmod.enqueue_alert(
+            conn,
+            f"prepare_failed:{post_id}:{step_status}:{now_s[:13]}",
+            level=level,
+            title=title,
+            body=body,
+            channel="telegram",
+            cooldown_sec=300,
+            now=now_s,
+        )
+    except Exception as e:  # noqa: BLE001
+        logger.warning("写入 prepare 失败告警异常：%s", e)
+    return {"alert": True, "retried": retried}
+
+
+# ---------------------------------------------------------------------------
 # tick
 # ---------------------------------------------------------------------------
 
@@ -776,8 +914,36 @@ def tick(
         if not isinstance(res, dict):
             res = {"status": "ok", "result": res}
         results[task] = res
+        step_status = str(res.get("status") or "").strip().lower()
+        if task == "prepare":
+            try:
+                _handle_prepare_failure(
+                    conn, config, now_dt, now_s, res, extra_ctx,
+                )
+            except Exception as e:  # noqa: BLE001
+                logger.warning("处理 prepare 失败告警异常：%s", e)
         try:
-            dbmod.set_setting(conn, f"last_run_{task}", now_s)
+            if task == "plan" and step_status == "error":
+                # 排期失败（常见：LLM 网关没起来/网络抖动）：不写 last_run_plan，
+                # 冷却 PLAN_RETRY_COOLDOWN_SEC 后自动重试，并推 TG 告警让用户知道。
+                dbmod.set_setting(conn, "last_plan_error_at", now_s)
+                err_msg = str(res.get("error") or res.get("error_text") or "未知错误")
+                dbmod.enqueue_alert(
+                    conn,
+                    f"plan_failed:{today}",
+                    level="warn",
+                    title=f"今日排期失败 {today}",
+                    body=(
+                        f"自动排期（plan）失败：{err_msg[:300]}\n"
+                        f"将在约 {PLAN_RETRY_COOLDOWN_SEC // 60} 分钟后自动重试；"
+                        "重试成功前今日不会自动写稿/发帖。"
+                    ),
+                    channel="telegram",
+                    cooldown_sec=PLAN_RETRY_COOLDOWN_SEC,
+                    now=now_s,
+                )
+            else:
+                dbmod.set_setting(conn, f"last_run_{task}", now_s)
         except Exception:  # noqa: BLE001
             pass
 

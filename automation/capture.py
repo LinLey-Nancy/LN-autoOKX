@@ -47,6 +47,7 @@ from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Seque
 from . import db as dbmod
 from . import media as media_mod
 from .config import Config, now_iso
+from .rules import extract_hook, strip_tail_tags_and_disclaimer
 
 STEP_CAPTURE = "capture"
 MAX_CAPTURE_TARGETS = 2
@@ -103,6 +104,7 @@ BLANK_RATIO = 0.98
 _PNG_SIG = b"\x89PNG\r\n\x1a\n"
 
 # 关键词正则（大小写不敏感；中文直接包含）
+_BTC_RE = re.compile(r"(?<![A-Za-z])(BTC|Bitcoin)(?![A-Za-z])|比特币|大饼", re.I)
 _ETH_RE = re.compile(r"(?<![A-Za-z])ETH(?![A-Za-z])|以太坊|以太币|以太", re.I)
 _SPX_RE = re.compile(
     r"(?<![A-Za-z])(SPX|SPX500|S&P\s?500|NASDAQ|NDX|DOW)(?![A-Za-z])|标普|纳指|纳斯达克|美股|道指|道琼斯",
@@ -243,39 +245,48 @@ def _post_text_blob(post_row: Any) -> str:
 
 
 def _chart_target(text: str) -> Dict[str, Any]:
-    """按关键词选行情图目标（ETH 优先 -> 美股/标普 -> 原油 -> 黄金 -> 默认 BTC）。"""
-    if _ETH_RE.search(text or ""):
-        return {
-            "kind": "chart",
-            "symbol": "ETH",
-            "label": "ETH 行情图",
-            "url": TV_ETH_URL,
-            "fallbacks": [CG_ETH_URL],
-        }
-    if _SPX_RE.search(text or ""):
-        return {
-            "kind": "chart",
-            "symbol": "SPX",
-            "label": "标普/美股行情图",
-            "url": TV_SPX_URL,
-            "fallbacks": [],
-        }
-    if _OIL_RE.search(text or ""):
-        return {
-            "kind": "chart",
-            "symbol": "UKOIL",
-            "label": "原油行情图",
-            "url": TV_OIL_URL,
-            "fallbacks": [],
-        }
-    if _GOLD_RE.search(text or ""):
-        return {
-            "kind": "chart",
-            "symbol": "XAUUSD",
-            "label": "黄金行情图",
-            "url": TV_GOLD_URL,
-            "fallbacks": [],
-        }
+    """按正文（先剥离末尾 $/# 标签行与免责声明）的主资产选行情图目标。
+
+    根据 BTC / ETH / SPX / OIL / GOLD 在正文中的出现次数 + 首句钩子加权（钩子权重 ×2）
+    选主资产，避免被尾部 ``$BTC $ETH`` 标签带偏；同分按 BTC → ETH → SPX → OIL → GOLD
+    的顺序稳定取舍（默认 BTC）。
+    """
+    body = strip_tail_tags_and_disclaimer(text)
+    if not body.strip():
+        body = str(text or "")
+    hook = extract_hook(body, 30)
+    specs: Tuple[Tuple[str, re.Pattern, Dict[str, Any]], ...] = (
+        ("BTC", _BTC_RE, {
+            "kind": "chart", "symbol": "BTC", "label": "BTC 行情图",
+            "url": TV_BTC_URL, "fallbacks": [CG_BTC_URL],
+        }),
+        ("ETH", _ETH_RE, {
+            "kind": "chart", "symbol": "ETH", "label": "ETH 行情图",
+            "url": TV_ETH_URL, "fallbacks": [CG_ETH_URL],
+        }),
+        ("SPX", _SPX_RE, {
+            "kind": "chart", "symbol": "SPX", "label": "标普/美股行情图",
+            "url": TV_SPX_URL, "fallbacks": [],
+        }),
+        ("OIL", _OIL_RE, {
+            "kind": "chart", "symbol": "UKOIL", "label": "原油行情图",
+            "url": TV_OIL_URL, "fallbacks": [],
+        }),
+        ("GOLD", _GOLD_RE, {
+            "kind": "chart", "symbol": "XAUUSD", "label": "黄金行情图",
+            "url": TV_GOLD_URL, "fallbacks": [],
+        }),
+    )
+    best_target: Optional[Dict[str, Any]] = None
+    best_score = 0
+    for _name, regex, target in specs:
+        score = len(regex.findall(body)) + 2 * len(regex.findall(hook))
+        if score > best_score:
+            best_score = score
+            best_target = target
+    if best_target is not None:
+        return dict(best_target)
+    # 没有任何资产关键词命中：默认 BTC
     return {
         "kind": "chart",
         "symbol": "BTC",
@@ -1274,6 +1285,10 @@ def capture_for_post(
     if not targets:
         return _fail(["没有可用的安全公开截图目标"], "自动截图失败：无可用目标")
     if len(targets) < MIN_CAPTURE_PATHS:
+        warnings.append(
+            f"可用截图目标仅 {len(targets)} 个（需要 {MIN_CAPTURE_PATHS} 个互补目标："
+            "行情图 + 话题页/白名单新闻页）；可补充贴合话题或关联新闻素材后重试"
+        )
         return _fail(
             [
                 f"可用截图目标仅 {len(targets)} 个（至少需要 {MIN_CAPTURE_PATHS} 张："

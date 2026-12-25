@@ -675,7 +675,7 @@ class FakeTelegramBotClient:
         return [u for u in self.updates if int(u.get("update_id", 0)) >= int(offset)]
 
     def send_message(self, text, chat_id=None, **kwargs):
-        self.sent.append({"text": text, "chat_id": chat_id})
+        self.sent.append({"text": text, "chat_id": chat_id, **kwargs})
         return {"message_id": len(self.sent)}
 
 
@@ -808,8 +808,9 @@ class TestTgBot(unittest.TestCase):
         self.assertIn(f"今日（{self.today}）", status_text)
         self.assertIn("ready=1", status_text)
         self.assertIn("published=1", status_text)
-        self.assertIn("proxy_api", status_text)
+        self.assertIn("代理 / 接口", status_text)
         self.assertIn("代理响应慢", status_text)
+        self.assertNotIn("proxy_api", status_text)
         self.assertIn("待人工评论：1 条", status_text)
         self.assertIn("待发告警：1 条", status_text)
 
@@ -836,7 +837,8 @@ class TestTgBot(unittest.TestCase):
         tg_bot.run_once(self.conn, self.cfg, client=fake2, health_runner=health_runner)
         self.assertEqual(health_runner.call_count, 2)
         self.assertIn("健康检查结果：warn", fake2.sent[0]["text"])
-        self.assertIn("[warn] chrome_cdp: CDP 不可达", fake2.sent[0]["text"])
+        self.assertIn("自动化 Chrome：没在运行，连不上（CDP 不可达）", fake2.sent[0]["text"])
+        self.assertIn("chrome:start", str(fake2.sent[0].get("reply_markup")))
         self.assertEqual(fake2.sent[1]["text"], fake2.sent[0]["text"])
 
     def test_toggle_commands(self):

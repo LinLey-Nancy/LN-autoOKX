@@ -106,6 +106,14 @@ def parse_whoami_output(output: str, returncode: int = 0) -> Dict[str, Any]:
     else:
         logged_in = False
 
+    # whoami 通过 browser-harness → CDP 访问 Agent Chrome；Chrome 没开时输出“浏览器桥错误”
+    chrome_unavailable = bool(
+        re.search(
+            r"浏览器桥错误|BU_CDP_URL=\S*\s*unreachable|CDP.*?unreachable|ConnectionRefusedError",
+            text,
+            re.IGNORECASE,
+        )
+    )
     block_reason: Optional[str] = None
     m = re.search(r"被门禁拦截\s*❌?\s*([A-Za-z0-9_\-]+)?", text)
     if m:
@@ -131,6 +139,7 @@ def parse_whoami_output(output: str, returncode: int = 0) -> Dict[str, Any]:
     return {
         "returncode": returncode,
         "logged_in": logged_in,
+        "chrome_unavailable": chrome_unavailable,
         "token_invalid_805": token_invalid,
         "can_post": can_post,
         "block_reason": block_reason,
@@ -192,6 +201,14 @@ def check_login(
         }
 
     if not parsed["logged_in"]:
+        if parsed.get("chrome_unavailable"):
+            # Chrome 没开导致 whoami 走不通，不代表登录失效：降级为 warn，避免误报
+            return {
+                "name": "orbit_login",
+                "status": "warn",
+                "detail": "Agent Chrome 未启动，无法检查登录态",
+                "raw": raw,
+            }
         extra = "（805 Token verification failed）" if parsed["token_invalid_805"] else ""
         return {
             "name": "orbit_login",
@@ -411,12 +428,27 @@ def run_health(
 
     _record(check_proxy(api_client, proxy_label=config.okx_proxy or "direct"))
 
+    chrome_checked = False
+    chrome_ok = True
     if skip_chrome:
         checks.append({"name": "chrome_cdp", "status": "skipped", "detail": "已跳过（--skip-chrome）"})
     else:
-        _record(check_chrome(config, timeout=timeout_chrome))
+        chrome_check = check_chrome(config, timeout=timeout_chrome)
+        _record(chrome_check)
+        chrome_checked = True
+        chrome_ok = chrome_check.get("status") == "ok"
 
-    _record(check_login(config, runner=whoami_runner))
+    if chrome_checked and not chrome_ok and whoami_runner is None:
+        # Chrome CDP 不可达时 whoami 走 browser-harness 要傻等 30~60s 才报桥错误；
+        # 直接跳过子进程，按“无法检查登录态”记录 warn（有 whoami_runner 注入时除外，方便测试）。
+        _record({
+            "name": "orbit_login",
+            "status": "warn",
+            "detail": "Agent Chrome 未启动，无法检查登录态",
+            "raw": {"logged_in": False, "chrome_unavailable": True},
+        })
+    else:
+        _record(check_login(config, runner=whoami_runner))
 
     try:
         _record(check_recent_posts(conn))

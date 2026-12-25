@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import json
 import os
+import random
 import re
 import shutil
 import subprocess
@@ -369,8 +370,18 @@ def _to_score(value: Any) -> Optional[float]:
     return None
 
 
-def _parse_judge_verdict(verdict: Any, n: int) -> Tuple[int, Optional[float], str]:
-    """解析评委 JSON，返回 (0 基 chosen_index, score, reason)。"""
+def _parse_judge_verdict(
+    verdict: Any,
+    n: int,
+    *,
+    rng: Optional[random.Random] = None,
+    scores_out: Optional[Dict[int, float]] = None,
+) -> Tuple[int, Optional[float], str]:
+    """解析评委 JSON，返回 (0 基 chosen_index, score, reason)。
+
+    ``rng`` 用于同分时的随机 tie-break（默认使用系统随机源，避免固定选最小下标）；
+    ``scores_out`` 非空时回填各候选评分（0 基下标 -> 分数）供上层复盘。
+    """
     if n <= 0:
         raise LLMError("候选数量无效")
     if not isinstance(verdict, (dict, list)):
@@ -491,10 +502,21 @@ def _parse_judge_verdict(verdict: Any, n: int) -> Tuple[int, Optional[float], st
                 elif b == 0:  # 容错：评委按 0 基给值
                     chosen_index = 0
     if chosen_index is None and scores:
-        chosen_index = max(scores.keys(), key=lambda i: (scores[i], -i))
+        best_score = max(scores.values())
+        tied = sorted(i for i, v in scores.items() if v == best_score)
+        if len(tied) == 1:
+            chosen_index = tied[0]
+        else:
+            picker = rng.choice if rng is not None else random.choice
+            chosen_index = picker(tied)
     if chosen_index is None:
         raise LLMError("评委输出缺少有效的候选编号或评分")
 
+    if scores_out is not None:
+        try:
+            scores_out.update({int(k): float(v) for k, v in scores.items()})
+        except Exception:  # noqa: BLE001
+            pass
     score = scores.get(chosen_index)
     if score is None:
         score = overall_score
@@ -502,14 +524,22 @@ def _parse_judge_verdict(verdict: Any, n: int) -> Tuple[int, Optional[float], st
     return chosen_index, score, reason
 
 
+_CANDIDATE_DIRECTIONS: Dict[int, str] = {
+    1: "换一种开头钩子与段落顺序：用更具体的数字/场景切入，不要重复候选 #1 的切入思路；",
+    2: "换一个观察视角与数据切入点：可以更短、更口语，换一种叙事节奏，不要重复前两个候选的结构；",
+}
+_CANDIDATE_FALLBACK_DIRECTION = "换一个完全不同的角度与结构，不要重复前面候选的开头与叙事顺序；"
+
+
 def _candidate_prompt(task_prompt: str, index: int) -> str:
-    """第 2 个及以后的候选追加轻量差异提示，提升候选多样性。"""
+    """第 2 个及以后的候选追加明确的差异化写作方向，提升候选多样性。"""
     if index == 0:
         return task_prompt
+    direction = _CANDIDATE_DIRECTIONS.get(index, _CANDIDATE_FALLBACK_DIRECTION)
     return (
         f"{task_prompt}\n\n"
-        f"（独立候选 #{index + 1}：请完整满足以上全部要求，"
-        "并在结构与表达上换一个思路，保证达到最高质量。）"
+        f"（独立候选 #{index + 1}：请完整满足以上全部要求，同时{direction}"
+        "目标始终是自然、有判断、抓人，且不编造数据。）"
     )
 
 
@@ -517,12 +547,20 @@ def _build_judge_prompt(
     task_prompt: str,
     rubric_prompt: str,
     candidates: Sequence[str],
+    judge_context: Optional[str] = None,
 ) -> str:
+    """构造盲评 prompt。
+
+    评委需要看到完整 rubric 与关键上下文：``judge_context`` 非空时用它（精简后的
+    post_meta / outline / snapshot / 规则 / 近期摘要）；未提供时使用**完整** task_prompt，
+    不再截断 2000 字，避免评委看不到要打分的依据。
+    """
+    context_text = str(judge_context) if judge_context not in (None, "") else str(task_prompt or "")
     lines = [
         "请作为独立评委，严格按照评分标准对以下匿名候选进行盲评，选出质量最高的一个。",
         "",
-        "【任务要求】",
-        str(task_prompt or "")[:2000],
+        "【任务要求与关键上下文】",
+        context_text,
         "",
         "【评分标准】",
         str(rubric_prompt or "综合准确性、可读性、完整性与任务契合度打分。"),
@@ -757,8 +795,13 @@ class LLMClient:
         effort: Optional[str] = None,
         timeout: Optional[float] = None,
         max_repairs: int = 2,
+        retries: Optional[int] = None,
     ) -> Any:
-        """生成并解析 JSON；解析失败自动把报错与原输出喂回模型 repair。"""
+        """生成并解析 JSON；解析失败自动把报错与原输出喂回模型 repair。
+
+        repair 阶段与底层传输重试分离：首次调用沿用 ``retries``（默认 2），
+        每次 repair 只做一次底层传输重试（``retries=1``），避免 3×3=9 次放大。
+        """
         try:
             repairs = max(0, int(max_repairs))
         except (TypeError, ValueError):
@@ -767,13 +810,16 @@ class LLMClient:
         current_prompt = "" if prompt is None else str(prompt)
         last_error: Optional[Exception] = None
         last_text = ""
+        initial_retries = retries
 
         for attempt in range(attempts):
+            transport_retries = initial_retries if attempt == 0 else 1
             res = self.generate_text(
                 current_prompt,
                 system=system,
                 effort=effort,
                 timeout=timeout,
+                retries=transport_retries if transport_retries is not None else 2,
             )
             last_text = res.text
             try:
@@ -798,11 +844,16 @@ class LLMClient:
         system: str = "",
         effort: Optional[str] = None,
         judge_effort: str = "max",
+        judge_context: Optional[str] = None,
+        rng: Optional[random.Random] = None,
     ) -> Dict[str, Any]:
         """生成 n 个候选，再用独立盲评调用打分挑出最优。
 
-        返回：{"chosen": str, "chosen_index": int(0 基), "score": float|None,
-        "reason": str, "candidates": List[str]}
+        - 盲评失败（格式抖动/调用异常）时优雅降级：保留已生成的候选，默认选候选 1，
+          并在返回值的 ``judge_fallback`` 中记录原因（同时给出 ``warnings``）。
+        - 同分时用 ``rng`` 随机挑（避免固定位置偏差）。
+        - 返回：{"chosen", "chosen_index", "score", "reason", "candidates",
+          "judge_fallback", "judge_scores", "warnings"}
         """
         try:
             count = int(n)
@@ -827,19 +878,45 @@ class LLMClient:
                 "score": None,
                 "reason": "仅 1 个候选，未调用评委",
                 "candidates": candidates,
+                "judge_fallback": None,
+                "judge_scores": [],
+                "warnings": [],
             }
 
-        judge_prompt = _build_judge_prompt(task_prompt, rubric_prompt, candidates)
-        verdict = self.generate_json(
-            judge_prompt,
-            system=DEFAULT_JUDGE_SYSTEM,
-            effort=judge_effort,
+        judge_prompt = _build_judge_prompt(
+            task_prompt, rubric_prompt, candidates, judge_context=judge_context,
         )
-        chosen_index, score, reason = _parse_judge_verdict(verdict, count)
+        judge_fallback: Optional[str] = None
+        judge_scores: Dict[int, float] = {}
+        warnings: List[str] = []
+        try:
+            verdict = self.generate_json(
+                judge_prompt,
+                system=DEFAULT_JUDGE_SYSTEM,
+                effort=judge_effort,
+                max_repairs=1,
+                retries=1,
+            )
+            chosen_index, score, reason = _parse_judge_verdict(
+                verdict, count, rng=rng, scores_out=judge_scores,
+            )
+        except Exception as e:  # noqa: BLE001 - 盲评失败降级，保留已生成候选
+            chosen_index = 0
+            score = None
+            judge_fallback = f"{type(e).__name__}: {_clip_text(e, 200)}"
+            reason = f"评委不可用，降级选择候选 1（{judge_fallback}）"
+            warnings.append(f"盲评失败已降级：{judge_fallback}")
+        indexed_scores = [
+            {"candidate": int(i) + 1, "score": float(judge_scores[int(i)])}
+            for i in sorted(judge_scores)
+        ]
         return {
             "chosen": candidates[chosen_index],
             "chosen_index": chosen_index,
             "score": score,
             "reason": reason,
             "candidates": candidates,
+            "judge_fallback": judge_fallback,
+            "judge_scores": indexed_scores,
+            "warnings": warnings,
         }

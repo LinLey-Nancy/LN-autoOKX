@@ -1255,6 +1255,43 @@ class TestScheduler(unittest.TestCase):
             self.assertEqual(calls2, [])
             self.assertEqual(res2["skipped"].get("plan"), "already_ran_today")
 
+    def test_plan_failure_alerts_and_retries_after_cooldown(self):
+        """排期失败（如 07:45 LLM 网关没起来）不能把今天永久标成已跑过：冷却后应自动重试 + 发告警。"""
+        with temp_env() as (root, cfg, conn):
+            calls = []
+
+            def failing_plan(conn_, cfg_, **ctx):
+                calls.append("plan-fail")
+                return {"status": "error", "error": "claude_cli 返回错误：Connection refused", "created": 0}
+
+            steps = self._all_steps([], include_tg=False)
+            steps["plan"] = failing_plan
+            res = scheduler_mod.tick(conn, cfg, now="2026-12-25T07:45:00+08:00", llm=object(), steps=steps)
+            self.assertIn("plan", res["executed"])
+            self.assertEqual(calls, ["plan-fail"])
+            self.assertIsNone(dbmod.get_setting(conn, "last_run_plan"))
+            self.assertEqual(dbmod.get_setting(conn, "last_plan_error_at"), "2026-12-25T07:45:00+08:00")
+            alert_rows = conn.execute(
+                "SELECT * FROM alerts WHERE dedupe_key LIKE 'plan_failed:%'"
+            ).fetchall()
+            self.assertEqual(len(alert_rows), 1)
+            self.assertIn("排期", alert_rows[0]["title"])
+
+            # 冷却期内不重试
+            calls2 = []
+            steps2 = self._all_steps(calls2, include_tg=False)
+            steps2["plan"] = failing_plan
+            res2 = scheduler_mod.tick(conn, cfg, now="2026-12-25T08:00:00+08:00", llm=object(), steps=steps2)
+            self.assertNotIn("plan", res2["executed"])
+            self.assertTrue(str(res2["skipped"].get("plan", "")).startswith("plan_retry_wait"))
+
+            # 超过冷却期后自动重试；本次成功 → 写入 last_run_plan
+            retry_calls = []
+            steps3 = self._all_steps(retry_calls, include_tg=False)
+            res3 = scheduler_mod.tick(conn, cfg, now="2026-12-25T08:20:00+08:00", llm=object(), steps=steps3)
+            self.assertIn("plan", res3["executed"])
+            self.assertEqual(dbmod.get_setting(conn, "last_run_plan"), "2026-12-25T08:20:00+08:00")
+
     def test_tick_interval_due_and_plan_paused(self):
         with temp_env() as (root, cfg, conn):
             dbmod.set_setting(conn, "last_run_health", "2026-12-25T09:55:00+08:00")   # 5m 前，未到期(20m)

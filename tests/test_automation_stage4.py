@@ -120,7 +120,8 @@ class FakeLLM:
         return LLMResult(text=str(item), backend="claude_cli", effort=effort or "max", duration_ms=1)
 
     def generate_candidates_and_pick(
-        self, task_prompt, rubric_prompt, n=3, system="", effort=None, judge_effort="max"
+        self, task_prompt, rubric_prompt, n=3, system="", effort=None, judge_effort="max",
+        judge_context=None, rng=None, **kwargs
     ):
         self.calls.append({
             "method": "generate_candidates_and_pick",
@@ -130,6 +131,7 @@ class FakeLLM:
             "system": system,
             "effort": effort,
             "judge_effort": judge_effort,
+            "judge_context": judge_context,
         })
         item = self.pick_responses.pop(0) if self.pick_responses else {
             "chosen": "默认候选", "chosen_index": 0, "score": 9.0,
@@ -477,6 +479,10 @@ class TestRules(unittest.TestCase):
             self.assertIn("docs/format-library.md", res["missing"])
             self.assertIn("≤500", res["summary"])
             self.assertTrue(res["core_rules"])
+            # 关键规则不因截断丢失
+            for key in ("个人观点", "以上为个人交易记录", "123/157", "首句", "2 张互补",
+                        "栏目名", "爆料", "跨市场", "正向写法"):
+                self.assertIn(key, res["summary"], key)
 
             docs = root / "docs"
             docs.mkdir()
@@ -500,11 +506,28 @@ class TestRules(unittest.TestCase):
             self.assertFalse(res2["degraded"])
             self.assertEqual(res2["missing"], [])
             self.assertIn("docs/format-library.md", res2["sources"])
-            self.assertIn("不要连续用同一模板", res2["summary"])
-            self.assertIn("不写冒号标签", res2["summary"])
-            self.assertIn("检查与最近帖子相似度", res2["summary"])
-            self.assertIn("别用套话连接词", res2["summary"])
-            self.assertNotIn("不应被抽取", res2["summary"])
+            # docs 抽取数据保留在 sections 供人工排查，但 summary 使用手写稳定规则
+            self.assertIn("不要连续用同一模板", " ".join(res2["sections"]["format_library"]))
+            self.assertIn("别用套话连接词", " ".join(res2["sections"]["writing_style"]))
+            self.assertNotIn("不应被抽取", " ".join(res2["sections"]["writing_style"]))
+
+            # 阶段化摘要：各自精简稳定，且包含关键规则
+            plan = rules_mod.load_writing_guidelines(cfg, for_stage="plan")
+            self.assertIn("周", plan["summary"])
+            self.assertIn("三环", plan["summary"])
+            self.assertIn("123/157", plan["summary"])
+            self.assertIn("2 张互补", plan["summary"])
+            draft = rules_mod.load_writing_guidelines(cfg, for_stage="draft")
+            self.assertIn("以上为个人交易记录与感悟", draft["summary"])
+            self.assertIn("首句", draft["summary"])
+            self.assertIn("只在正文真的讲到该资产", draft["summary"])
+            review = rules_mod.load_writing_guidelines(cfg, for_stage="review")
+            self.assertIn("±0.3%", review["summary"])
+            self.assertIn("硬项", review["summary"])
+            self.assertIn("软项", review["summary"])
+            # 不再半句截断（不出现省略号截断残留）
+            for line in (plan["summary"].splitlines() + draft["summary"].splitlines()):
+                self.assertFalse(line.endswith("…"), line)
 
     def test_get_recent_context_aggregates(self):
         with tempfile.TemporaryDirectory() as td:
@@ -621,7 +644,8 @@ class TestPipelinePlan(unittest.TestCase):
                 "topic_source": "常规",
                 "has_images": 1,
                 "summary": f"第{i + 1}条角度",
-                "first_hand_note": "",
+                "public_data_angle": "公开数据：BTC 4h MA20 46,150",
+                "column_tag": "【LinLey 风控笔记】" if i in (0, 2) else "",
             })
         return {"posts": posts}
 
@@ -634,7 +658,8 @@ class TestPipelinePlan(unittest.TestCase):
     def test_plan_day_repairs_output_and_persists(self):
         llm = FakeLLM(json_responses=[self._llm_payload(8)])
         res = pipeline_mod.plan_day(
-            self.conn, self.cfg, llm, post_date="2026-12-25", rng=random.Random(42)
+            self.conn, self.cfg, llm, post_date="2026-12-25", rng=random.Random(42),
+            now="2026-12-25T08:00:00+08:00",
         )
         self.assertEqual(res["status"], "ok")
         self.assertEqual(res["created"], 5)  # 8 条被截断到 max=5
@@ -642,6 +667,7 @@ class TestPipelinePlan(unittest.TestCase):
         self.assertEqual(len(llm.calls), 1)
         self.assertEqual(llm.calls[0]["effort"], "max")
         self.assertIn("posts", llm.calls[0]["prompt"])
+        self.assertIn("当前时间", llm.calls[0]["prompt"])  # 补排期时需要知道现在几点
 
         rows = self._planned_rows()
         self.assertEqual(len(rows), 5)
@@ -649,8 +675,11 @@ class TestPipelinePlan(unittest.TestCase):
             self.assertEqual(row["status"], "planned")
             self.assertEqual(row["source_origin"], "auto")
             self.assertEqual(row["post_date"], "2026-12-25")
-            self.assertNotEqual(row["topic_id"], "T2")
-            self.assertIn(row["topic_id"], ("T1", "T3"))
+            # 已满/下架话题不再使用；未自动塞不相关热门话题（允许留空）
+            self.assertNotIn(row["topic_id"], ("T2", "T3"))
+            self.assertIn(row["topic_id"], ("T1", None))
+        self.assertTrue(any(row["topic_id"] is None for row in rows))
+        self.assertTrue(all(row["first_hand_note"] for row in rows))
 
         # 时间：当天、避开静默 00:00–07:30、非整点、间隔 ≥25 分钟
         times = []
@@ -665,11 +694,12 @@ class TestPipelinePlan(unittest.TestCase):
         for i in range(1, len(times)):
             self.assertGreaterEqual((times[i] - times[i - 1]).total_seconds() / 60.0, 25.0)
 
-        # 结尾：最近两条都是问句 → 计划第一条必须改为陈述，且相邻不重复
+        # 结尾：最近两条都是问句 → 计划第一条必须改为陈述；之后一问一陈时不再强制交替
         endings = [row["ending_type"] for row in rows]
         self.assertEqual(endings[0], "陈述")
-        for i in range(1, len(endings)):
-            self.assertNotEqual(endings[i], endings[i - 1])
+        self.assertEqual(endings[1], "陈述")  # 不在一问一陈时强行覆盖模型选择
+        for i in range(2, len(endings)):
+            self.assertFalse(endings[i] == endings[i - 1] == endings[i - 2])
 
         # 配图：最近两篇都是 1 → 计划第一条必须为 0，且全程不连续 3 篇相同
         images = [1, 1] + [int(row["has_images"]) for row in rows]
@@ -688,7 +718,10 @@ class TestPipelinePlan(unittest.TestCase):
 
         # 幂等保护：不带 force 直接跳过，不再调用 LLM
         llm2 = FakeLLM(json_responses=[self._llm_payload(3)])
-        res2 = pipeline_mod.plan_day(self.conn, self.cfg, llm2, post_date="2026-12-25")
+        res2 = pipeline_mod.plan_day(
+            self.conn, self.cfg, llm2, post_date="2026-12-25",
+            now="2026-12-25T08:00:00+08:00",
+        )
         self.assertEqual(res2["status"], "skipped")
         self.assertEqual(res2["reason"], "already_planned")
         self.assertEqual(llm2.calls, [])
@@ -697,7 +730,8 @@ class TestPipelinePlan(unittest.TestCase):
         # force + 返回数量不足：补齐到 daily_min_posts=3
         llm3 = FakeLLM(json_responses=[self._llm_payload(1)])
         res3 = pipeline_mod.plan_day(
-            self.conn, self.cfg, llm3, post_date="2026-12-25", force=True, rng=random.Random(7)
+            self.conn, self.cfg, llm3, post_date="2026-12-25", force=True,
+            rng=random.Random(7), now="2026-12-25T08:00:00+08:00",
         )
         self.assertEqual(res3["status"], "ok")
         self.assertEqual(res3["created"], 3)

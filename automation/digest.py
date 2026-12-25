@@ -30,8 +30,8 @@ STEP_DIGEST = "digest"
 MAX_MEMO_CHARS = 600
 METRIC_PRIORITY_LABELS = ("72h", "24h")
 
-# 提示词已拆到 automation/prompts/*.md；保留模块级常量作为向后兼容别名。
-DIGEST_SYSTEM = prompts_loader.load_prompt("digest_summary_system")
+# 提示词已拆到 automation/prompts/*.md；仅保留有测试直接引用的向后兼容别名。
+DIGEST_SYSTEM = prompts_loader.load_prompt("digest_summary_system")  # 向后兼容别名（测试引用）
 
 TIME_SLOTS: Tuple[Tuple[str, int, int], ...] = (
     ("00-05", 0, 5),
@@ -187,6 +187,9 @@ def pick_metric_snapshot(metrics: Iterable[Any]) -> Optional[Any]:
     )
 
 
+SMALL_SAMPLE_THRESHOLD = 3
+
+
 def _group_stats(samples: List[Dict[str, Any]]) -> Dict[str, Any]:
     measured = [s for s in samples if s.get("has_metric")]
     views = [s["views"] for s in measured]
@@ -197,6 +200,7 @@ def _group_stats(samples: List[Dict[str, Any]]) -> Dict[str, Any]:
     return {
         "count": len(samples),
         "measured_count": len(measured),
+        "small_sample": len(measured) < SMALL_SAMPLE_THRESHOLD,
         "avg_views": _round(_mean(views)),
         "median_views": _round(_median(views)),
         "avg_likes": _round(_mean(likes)),
@@ -320,19 +324,42 @@ def _build_stats_summary(
         (fmt, st) for fmt, st in by_format.items()
         if st.get("measured_count", 0) > 0 and st.get("avg_views") is not None
     ]
-    if measured_formats:
-        best_fmt, best_st = max(measured_formats, key=lambda kv: kv[1].get("avg_views") or 0)
-        worst_fmt, worst_st = min(measured_formats, key=lambda kv: kv[1].get("avg_views") or 0)
+    strong_formats = [
+        (fmt, st) for fmt, st in measured_formats
+        if st.get("measured_count", 0) >= SMALL_SAMPLE_THRESHOLD
+    ]
+    if len(strong_formats) >= 2:
+        best_fmt, best_st = max(strong_formats, key=lambda kv: kv[1].get("avg_views") or 0)
+        worst_fmt, worst_st = min(strong_formats, key=lambda kv: kv[1].get("avg_views") or 0)
         lines.append(
-            f"表现较好：格式「{best_fmt}」平均浏览 {best_st.get('avg_views')}"
-            f"（{best_st.get('count')} 篇）；相对偏弱：「{worst_fmt}」平均 {worst_st.get('avg_views')}。"
+            f"样本≥{SMALL_SAMPLE_THRESHOLD} 的格式里：表现较好「{best_fmt}」平均浏览 {best_st.get('avg_views')}"
+            f"（{best_st.get('measured_count')} 篇）；相对偏弱「{worst_fmt}」平均 {worst_st.get('avg_views')}。"
         )
+    elif len(strong_formats) == 1:
+        fmt, st = strong_formats[0]
+        lines.append(
+            f"样本≥{SMALL_SAMPLE_THRESHOLD} 的格式只有「{fmt}」：平均浏览 {st.get('avg_views')}"
+            f"（{st.get('measured_count')} 篇）；其余格式样本 <{SMALL_SAMPLE_THRESHOLD}，不下结论。"
+        )
+    else:
+        lines.append(
+            f"各格式样本均 <{SMALL_SAMPLE_THRESHOLD}（或暂无指标），暂不对格式/时段表现下结论。"
+        )
+    small_fmt = [
+        fmt for fmt, st in by_format.items()
+        if 0 < st.get("measured_count", 0) < SMALL_SAMPLE_THRESHOLD
+    ]
+    if small_fmt:
+        lines.append("小样本提醒（<3 篇，仅作观察不形成结论）：" + "、".join(small_fmt[:5]))
     with_img = by_images.get("yes") or {}
     without_img = by_images.get("no") or {}
     if with_img.get("measured_count") and without_img.get("measured_count"):
+        suffix = ""
+        if min(with_img.get("measured_count") or 0, without_img.get("measured_count") or 0) < SMALL_SAMPLE_THRESHOLD:
+            suffix = "（样本偏小，仅作观察）"
         lines.append(
             f"配图对比：有图平均浏览 {with_img.get('avg_views')}（{with_img.get('count')} 篇），"
-            f"无图平均 {without_img.get('avg_views')}（{without_img.get('count')} 篇）。"
+            f"无图平均 {without_img.get('avg_views')}（{without_img.get('count')} 篇）{suffix}。"
         )
 
     lines.append(
@@ -344,7 +371,8 @@ def _build_stats_summary(
         f"整体互动率 {round((anti_bot.get('engagement_rate') or 0) * 100, 2)}%。"
     )
     lines.append(
-        "明日建议：保持格式/配图/结尾轮换，减少连续相同收尾与话题复用，"
+        "明日建议（观察记录，不是硬指令）：保持格式/配图/结尾/时段轮换，减少连续相同收尾与话题复用；"
+        "样本 <3 的格式/时段只当线索，别因为单篇高浏览就固定一种写法；"
         "空仓比例高时换事件或数据角度，别只写重复盘面。"
     )
     return _clip_memo("\n".join(lines))
@@ -397,20 +425,34 @@ def _build_llm_prompt(
     anti_bot: Dict[str, Any],
     samples: List[Dict[str, Any]],
     config: Optional[Config] = None,
+    *,
+    by_topic_alive: Optional[Dict[str, Any]] = None,
+    by_time_slot: Optional[Dict[str, Any]] = None,
 ) -> str:
     payload = {
         "date": date_str,
         "days": days,
+        "window_days": days,
         "overall": overall,
         "by_format_type": by_format,
         "by_has_images": by_images,
+        "by_topic_alive": by_topic_alive or {},
+        "by_time_slot": by_time_slot or {},
         "by_hour": by_hour,
         "anti_bot": anti_bot,
+        "small_sample_threshold": SMALL_SAMPLE_THRESHOLD,
+        "small_sample_note": (
+            f"样本数（measured_count）< {SMALL_SAMPLE_THRESHOLD} 的格式/时段不要下强结论，"
+            "只作为观察线索；重点提炼有足够样本且有流量的可复用特征与轮换建议。"
+        ),
         "samples": _samples_for_prompt(samples),
     }
     return prompts_loader.render_prompt(
         "digest_summary_user",
-        {"payload_json": json.dumps(payload, ensure_ascii=False, default=str)},
+        {
+            "payload_json": json.dumps(payload, ensure_ascii=False, default=str),
+            "days": days,
+        },
         config=config,
     )
 
@@ -560,6 +602,8 @@ def build_digest(
             prompt = _build_llm_prompt(
                 date_str, days_int, overall, by_format, by_images,
                 by_hour, anti_bot, samples, config=config,
+                by_topic_alive=by_topic_alive,
+                by_time_slot=by_time_slot,
             )
             digest_system = prompts_loader.load_prompt("digest_summary_system", config)
             res = _call_llm_text(llm, prompt, digest_system, "max")
@@ -579,9 +623,10 @@ def build_digest(
     if not memo:
         memo = stats_summary or f"{date_str} 近 {days_int} 天复盘摘要为空。"
 
-    # 5) 写入 settings（供次日 plan_day 自动读取）
+    # 5) 写入 settings（供次日 plan_day 自动读取；同时记录生成时间供过期判断）
     try:
         dbmod.set_setting(conn, "latest_digest_memo", memo)
+        dbmod.set_setting(conn, "latest_digest_memo_at", now_s)
     except Exception as e:  # noqa: BLE001
         warnings.append(f"写入 latest_digest_memo 失败：{e}")
 

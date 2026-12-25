@@ -1307,6 +1307,8 @@ class _BtnClient:
 
     def answer_callback_query(self, callback_query_id, text=None, show_alert=False):
         self.answers.append(callback_query_id)
+        self.answer_texts = getattr(self, "answer_texts", [])
+        self.answer_texts.append(text)
         return True
 
     def edit_message_reply_markup(self, chat_id, message_id, reply_markup=None):
@@ -1441,6 +1443,37 @@ class TestCommentBatchButtons(unittest.TestCase):
             # 手动输入状态下点底部「状态」按钮不会被误当回复文本
             out_status = tg_bot_mod._route_message(conn, cfg, "状态")
             self.assertIn("自动化状态", out_status)
+
+    def test_duplicate_ai_clicks_do_not_regenerate_or_spam(self):
+        """连点多次「AI回复」：只调用一次 LLM、只发一条建议消息，其余点击只回 toast 提示。"""
+        with temp_env(env={"TG_BOT_TOKEN": "123:abc", "TG_CHAT_ID": "456"}) as (root, cfg, conn):
+            _p1, rid = self._seed(conn, "1")
+            llm = _AiLLM({"analysis": "正常回应。", "reply": "谢谢支持，一起关注后续变化。"})
+            updates = []
+            for i, cb_id in enumerate(("cb-ai-1", "cb-ai-2", "cb-ai-3")):
+                updates.append({
+                    "update_id": 9000 + i,
+                    "callback_query": {"id": cb_id, "data": f"cmt:ai:{rid}",
+                                       "message": {"message_id": 40, "chat": {"id": self.CHAT}}},
+                })
+            client = _BtnClient(updates)
+            res = tg_bot_mod.run_once(conn, cfg, client=client, llm=llm)
+
+            self.assertEqual(len(llm.prompts), 1)
+            self.assertEqual(len(client.sent), 1)
+            self.assertEqual(res["replies_sent"], 1)
+            self.assertIn("将要回复 读者甲，内容为：谢谢支持，一起关注后续变化。", client.sent[0]["text"])
+            # 三个回调都得到了回应：第一次提示“正在生成”，后两次提示已有待确认
+            self.assertEqual(client.answers, ["cb-ai-1", "cb-ai-2", "cb-ai-3"])
+            self.assertIn("正在生成", client.answer_texts[0] or "")
+            for text in client.answer_texts[1:]:
+                self.assertIn("待确认", text or "")
+
+            # 待确认还在时再用 /ai 同一条评论：也不重复调用 LLM
+            llm2 = _AiLLM({"analysis": "不应被调用", "reply": "不应被调用"})
+            out2 = tg_bot_mod._route_message(conn, cfg, "/ai CMTB-1", llm=llm2)
+            self.assertEqual(len(llm2.prompts), 0)
+            self.assertIn("已有一条给 读者甲 的待确认 AI 回复", str(out2))
 
     def test_callback_ai_ignore_and_manual_input_flow(self):
         with temp_env(env={"TG_BOT_TOKEN": "123:abc", "TG_CHAT_ID": "456"}) as (root, cfg, conn):
@@ -1598,6 +1631,33 @@ class TestTodayViewButtonsAndFormatting(unittest.TestCase):
         self.assertEqual(captured.get("parse_mode"), "HTML")
         self.assertIn("inline_keyboard", captured.get("reply_markup") or {})
 
+    def test_send_bot_reply_menu_keyboard_without_dropping_inline(self):
+        """纯文本回复要带底部常驻菜单键盘；带 inline 按钮的回复保持 inline 原样（两者不能合并）。"""
+        captured = []
+
+        class Client:
+            def send_message(self, text, chat_id=None, **kwargs):
+                captured.append(kwargs)
+                return {"message_id": 1}
+
+        # 纯文本回复 → 带菜单键盘
+        tg_bot_mod._send_bot_reply(Client(), "普通回复", "456")
+        mk = captured[0].get("reply_markup") or {}
+        labels = [b["text"] for row in mk.get("keyboard", []) for b in row]
+        for label in ("状态", "今日", "评论", "健康", "暂停", "恢复"):
+            self.assertIn(label, labels)
+        self.assertTrue(mk.get("is_persistent"))
+
+        # 带 inline 键盘的回复 → 只保留 inline 按钮，不能混入 keyboard（否则 inline 会被客户端丢掉）
+        reply = tg_bot_mod.BotReply(
+            "<b>x</b>", {"inline_keyboard": [[{"text": "启动", "callback_data": "chrome:start"}]]},
+            parse_mode="HTML",
+        )
+        tg_bot_mod._send_bot_reply(Client(), reply, "456")
+        mk2 = captured[1].get("reply_markup") or {}
+        self.assertEqual(mk2["inline_keyboard"][0][0]["callback_data"], "chrome:start")
+        self.assertNotIn("keyboard", mk2)
+
     def test_comment_notification_sends_html(self):
         with temp_env() as (root, cfg, conn):
             pid = insert_post(
@@ -1630,6 +1690,134 @@ class TestTodayViewButtonsAndFormatting(unittest.TestCase):
             self.assertIn("读者&lt;甲&gt;", text)
             self.assertIn("内容 &lt;b&gt; 不是标签", text)
             self.assertIn("reply_markup", kwargs)
+
+
+class TestHealthReadabilityAndChromeStart(unittest.TestCase):
+    def test_comments_reply_escapes_placeholder_tags(self):
+        """「评论」列表是 HTML 消息，<comment_id> 等占位符必须转义，否则 Telegram 拒发、用户点了没反应。"""
+        with temp_env() as (root, cfg, conn):
+            insert_post(conn, status="published", content_id="C-ESC", summary="帖子摘要")
+            conn.execute(
+                "INSERT INTO comments(content_id, comment_id, author_name, text, comment_time, "
+                "classification, action, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?)",
+                ("C-ESC", "CMT-1", "读者", "写得不错", "2026-12-25T10:00:00+08:00",
+                 "normal", "needs_human", "2026-12-25T10:01:00+08:00", "2026-12-25T10:01:00+08:00"),
+            )
+            conn.commit()
+            reply = tg_bot_mod._route_message(conn, cfg, "评论")
+            self.assertEqual(getattr(reply, "parse_mode", None), "HTML")
+            self.assertIn("&lt;comment_id&gt;", reply)
+            self.assertIn("&lt;回复文本&gt;", reply)
+            self.assertNotIn("<comment_id>", reply)
+            self.assertNotIn("<回复文本>", reply)
+            markup = getattr(reply, "reply_markup", None)
+            self.assertTrue(markup and markup.get("inline_keyboard"))
+
+    def test_status_and_health_offer_chrome_start_button(self):
+        with temp_env() as (root, cfg, conn):
+            dbmod.record_health(conn, "proxy_api", "ok", "话题榜返回 1 条")
+            dbmod.record_health(
+                conn, "chrome_cdp", "warn",
+                "CDP 不可达（http://127.0.0.1:9333/json/version）：URLError: <urlopen error timed out>",
+            )
+            dbmod.record_health(
+                conn, "orbit_login", "warn", "Agent Chrome 未启动，无法检查登录态",
+                raw={"logged_in": False, "chrome_unavailable": True},
+            )
+            status = tg_bot_mod._build_status_text(conn, cfg)
+            self.assertIn("自动化 Chrome：没在运行", status)
+            self.assertIn("OKX 登录：暂时查不了", status)
+            self.assertNotIn("http://127.0.0.1:9333", status)
+            self.assertIn("chrome:start", str(getattr(status, "reply_markup", None)))
+
+            health_runner = lambda c, cfg_: {
+                "status": "warn",
+                "checks": [
+                    {"name": "proxy_api", "status": "ok", "detail": "话题榜返回 1 条"},
+                    {"name": "chrome_cdp", "status": "warn", "detail": "CDP 不可达"},
+                    {
+                        "name": "orbit_login", "status": "warn",
+                        "detail": "Agent Chrome 未启动，无法检查登录态",
+                        "raw": {"logged_in": False, "chrome_unavailable": True},
+                    },
+                ],
+            }
+            health = tg_bot_mod._run_health_command(conn, cfg, health_runner=health_runner)
+            self.assertIn("健康检查结果：warn（有提醒）", health)
+            self.assertIn("自动化 Chrome：没在运行", health)
+            self.assertIn("OKX 登录：暂时查不了", health)
+            self.assertIn("chrome:start", str(getattr(health, "reply_markup", None)))
+
+    def test_chrome_start_callback_starts_chrome_runs_health_and_keeps_window(self):
+        with temp_env() as (root, cfg, conn):
+            state = {"up": False, "started": 0}
+
+            def checker(c):
+                return state["up"]
+
+            def starter(c):
+                state["started"] += 1
+                state["up"] = True
+                return True
+
+            calls = []
+
+            def fake_health(c, cfg_):
+                calls.append(1)
+                return {
+                    "status": "ok",
+                    "checks": [
+                        {"name": "chrome_cdp", "status": "ok", "detail": "CDP 可用：Chrome/159"},
+                        {
+                            "name": "orbit_login", "status": "ok",
+                            "detail": "已登录，可发帖（canPost=True）（uid=123，authorId=913）",
+                            "raw": {"logged_in": True, "can_post": True, "uid": "123", "author_id": "913"},
+                        },
+                    ],
+                }
+
+            with patch.object(capture_mod, "stop_chrome") as stop_mock:
+                reply = tg_bot_mod._handle_callback_query(
+                    conn, cfg, "chrome:start",
+                    health_runner=fake_health, chrome_checker=checker, chrome_starter=starter,
+                )
+                stop_mock.assert_not_called()
+            self.assertEqual(state["started"], 1)
+            self.assertTrue(state["up"])
+            self.assertEqual(len(calls), 1)
+            self.assertIn("Chrome 已启动并保持打开", reply)
+            self.assertIn("自动化 Chrome：已连接", reply)
+            self.assertIn("OKX 登录：已登录，可以发帖", reply)
+            self.assertNotIn("uid=", reply)
+            self.assertNotIn("authorId", reply)
+
+    def test_health_reply_omits_uid_and_token_ids(self):
+        with temp_env() as (root, cfg, conn):
+            health_runner = lambda c, cfg_: {
+                "status": "ok",
+                "checks": [
+                    {"name": "proxy_api", "status": "ok", "detail": "话题榜返回 1 条（代理 http://127.0.0.1:7897）"},
+                    {"name": "chrome_cdp", "status": "ok", "detail": "CDP 可用：Chrome/159.0.8154.108"},
+                    {
+                        "name": "orbit_login", "status": "ok",
+                        "detail": "已登录，可发帖（canPost=True）（uid=779669994488829360，authorId=913845612310216704）",
+                        "raw": {"logged_in": True, "can_post": True, "uid": "779669994488829360"},
+                    },
+                    {
+                        "name": "recent_posts", "status": "warn",
+                        "detail": "最近 20 篇：reviewState=3 0 篇，topic_alive=0 4 篇",
+                        "raw": {"checked": 20, "review_state_3": [], "topic_alive_0": ["1", "2", "3", "4"]},
+                    },
+                ],
+            }
+            health = tg_bot_mod._run_health_command(conn, cfg, health_runner=health_runner)
+            self.assertIn("OKX 登录：已登录，可以发帖", health)
+            self.assertIn("最近 20 篇里 4 篇所在话题已失效", health)
+            self.assertNotIn("779669994488829360", health)
+            self.assertNotIn("913845612310216704", health)
+            self.assertNotIn("canPost", health)
+            self.assertNotIn("topic_alive", health)
+            self.assertIsNone(getattr(health, "reply_markup", None))
 
 
 if __name__ == "__main__":

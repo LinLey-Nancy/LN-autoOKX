@@ -6,7 +6,8 @@
    - 取 comments 中 classification='unclassified' 且 action='new'（按时间升序）
    - 规则预筛（明显辱骂 / 广告灌水直接忽略）+ LLM 分类（normal | correction | abuse | spam | risk）
    - abuse / spam -> action='ignored'
-   - correction / risk -> action='needs_human' 并写入 alerts（提醒人工，不自动顶嘴/删帖）
+   - correction / risk -> action='needs_human' 并随新评论汇总 TG 消息提醒人工（不单独写 alerts，
+     也不自动顶嘴/删帖）
    - normal -> auto_reply_enabled='1' 时生成自然简短回复草稿并写入 pending_reply，
      planned_reply_at = now + random(8..45 分钟)；关闭时写入草稿并置 needs_human 供人工批准
 2. execute_due_replies(conn, config, *, dry_run=False, runner=None, limit=5)
@@ -48,9 +49,8 @@ REPLY_DELAY_MIN_MIN = 8
 REPLY_DELAY_MAX_MIN = 45
 DEFAULT_REPLY_TIMEOUT_SEC = 120.0
 
-# 提示词已拆到 automation/prompts/*.md；保留模块级常量作为向后兼容别名。
-REPLY_CLASSIFY_SYSTEM = prompts_loader.load_prompt("replies_classify_system")
-REPLY_DRAFT_SYSTEM = prompts_loader.load_prompt("replies_draft_system")
+# 提示词已拆到 automation/prompts/*.md；仅保留有测试直接引用的向后兼容别名。
+REPLY_DRAFT_SYSTEM = prompts_loader.load_prompt("replies_draft_system")  # 向后兼容别名（测试引用）
 
 # ---------------------------------------------------------------------------
 # 规则预筛 / 兜底分类
@@ -59,7 +59,8 @@ REPLY_DRAFT_SYSTEM = prompts_loader.load_prompt("replies_draft_system")
 _SPAM_PATTERNS: Tuple[re.Pattern, ...] = (
     re.compile(r"https?://|www\.|t\.me/", re.I),
     re.compile(r"(?:vx|wx|wechat|qq|微信|威信|v信)\s*[:：]?\s*[A-Za-z0-9_-]{4,}", re.I),
-    re.compile(r"加(?:我|群|好友|微信|vx|v信|微)\b|加我(?:微信|vx|好友)?|私信我|私聊我", re.I),
+    # 加我/加群等引流：排除「增加/追加/附加/添加」等正常动词前缀，避免误杀正常评论
+    re.compile(r"(?<![增追附添])加(?:我|群|好友|微信|vx|v信|微)|(?<![增追附添])加我(?:微信|vx|v信|好友)?|私信我|私聊我", re.I),
     re.compile(r"邀请码|返佣|注册链接|推广链接|拉新|带单|免费带|跟单群|收徒", re.I),
     re.compile(r"互关|互粉|关注我|求关注|点赞关注|刷单|兼职|日入|月入\d|躺赚", re.I),
     re.compile(r"0x[a-fA-F0-9]{20,}|合约地址|钱包地址", re.I),
@@ -196,8 +197,8 @@ def _classify_with_llm(
     prompt = prompts_loader.render_prompt(
         "replies_classify_user",
         {
-            "post_text": (post_text or "（无）")[:400],
-            "comment_text": (text or "")[:500],
+            "post_text": (post_text or "（无）")[:600],
+            "comment_text": (text or "")[:600],
         },
         config=config,
     )
@@ -227,6 +228,27 @@ def _classify_with_llm(
     return label, reason, None
 
 
+def _trim_reply_text(text: Any, *, soft: int = 80, hard: int = 120) -> str:
+    """把回复草稿收紧到自然长度：≤80 字原样；80–120 字优先裁到 ≤80 的句末/逗号；
+    >120 字裁到 ≤120 的句末（尽量不留半句，不等到 220 字才截）。"""
+    s = re.sub(r"\s+", " ", str(text or "")).strip()
+    if not s:
+        return ""
+    if len(s) <= soft:
+        return s
+    limit = hard if len(s) > hard else soft
+    seg = s[:limit]
+    for punct in ("。", "！", "？", "!", "?", "；", ";"):
+        idx = seg.rfind(punct)
+        if idx >= 9:
+            return seg[: idx + 1].strip()
+    for punct in ("，", ",", "、"):
+        idx = seg.rfind(punct)
+        if idx >= 12:
+            return seg[:idx].rstrip() + "…"
+    return seg[: max(1, limit - 1)].rstrip() + "…"
+
+
 def _generate_reply_draft(
     llm: Any,
     post_text: str,
@@ -238,9 +260,9 @@ def _generate_reply_draft(
     prompt = prompts_loader.render_prompt(
         "replies_draft_user",
         {
-            "post_text": (post_text or "（无）")[:400],
+            "post_text": (post_text or "（无）")[:600],
             "author": author or "匿名",
-            "comment_text": (comment_text or "")[:500],
+            "comment_text": (comment_text or "")[:600],
         },
         config=config,
     )
@@ -253,9 +275,7 @@ def _generate_reply_draft(
     # 去掉模型偶尔加的整段引号
     if len(text) >= 2 and text[0] in ('"', "“", "'") and text[-1] in ('"', "”", "'"):
         text = text[1:-1].strip()
-    text = re.sub(r"\s+", " ", text).strip()
-    if len(text) > 220:
-        text = text[:219].rstrip() + "…"
+    text = _trim_reply_text(text)
     if not text:
         return "", "LLM 返回空回复"
     return text, None
@@ -864,6 +884,14 @@ def send_comment_notifications(
 # ---------------------------------------------------------------------------
 
 MAX_APPROVED_REPLY_LEN = 500
+_SUGGEST_CLASS_INFO: Dict[str, Tuple[str, str]] = {
+    "normal": ("正常提问/讨论", "回应对方具体观点或数据，像真人聊天，可补充数据但要克制，不确定就说不确定；不要每条都反问"),
+    "correction": ("可能指出错误", "先核对对方指出的数据或事实；无法核实就克制承认不确定，不要硬杠、不承认未核实的错误、不编造数据"),
+    "risk": ("高风险/需人工", "保持克制、不争辩不承诺，不编造事实，必要时建议对方走官方渠道并留给人工处理"),
+    "abuse": ("辱骂/挑衅", "克制、不反击不嘲讽，必要时忽略或交给人工"),
+    "spam": ("广告/灌水", "不互动、不导流，交由人工处理"),
+    "unclassified": ("未分类", "先按正常评论核实后回应；不确定就克制"),
+}
 
 
 def _load_comment_for_ai(conn: sqlite3.Connection, comment_ref: Any) -> Any:
@@ -920,6 +948,10 @@ def suggest_comment_reply(
     author = str(row["author_name"] or "匿名")
     comment_text = str(row["text"] or "")
     classification = str(row["classification"] or "unclassified")
+    cls_label, cls_strategy = _SUGGEST_CLASS_INFO.get(
+        classification, _SUGGEST_CLASS_INFO["unclassified"]
+    )
+    classification_text = f"{cls_label}（{classification}；建议策略：{cls_strategy}）"
 
     try:
         prompt = prompts_loader.render_prompt(
@@ -927,8 +959,8 @@ def suggest_comment_reply(
             {
                 "post_context": post_context,
                 "comment_author": author,
-                "comment_text": comment_text[:500],
-                "comment_classification": classification,
+                "comment_text": comment_text[:600],
+                "comment_classification": classification_text,
             },
             config=config,
         )
