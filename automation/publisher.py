@@ -60,7 +60,8 @@ _CONTENT_ID_LINE_RE = re.compile(r"(?m)^\s*contentId=([^\s]+)\s*$")
 _CONTENT_ID_JSON_RE = re.compile(r'"contentI[dD]"\s*:\s*"?([A-Za-z0-9_-]+)"?')
 _CASH_TAG_RE = re.compile(r"\$([A-Za-z][A-Za-z0-9]{1,11})")
 _LOGIN_INVALID_RE = re.compile(
-    r"(?<!\d)805(?!\d)|token verification failed|未登录\s*OKX|userlogout=1", re.I
+    r"(?<!\d)805(?!\d)|token verification failed|未登录\s*OKX|OKX\s*未登录|LOGIN_REQUIRED|userlogout=1",
+    re.I,
 )
 _OK_FALSE_RE = re.compile(r'"ok"\s*:\s*false', re.I)
 
@@ -1283,7 +1284,7 @@ def publish_long_article(
         if not chrome_ok:
             _record("error", "长文发布前 Chrome 未就绪", chrome_err or "CDP 不可达")
             return {"status": "blocked", "ok": False, "post_id": pid,
-                    "reason": "chrome_unavailable",
+                    "reason": "chrome_unavailable", "submitted": False,
                     "error": f"Agent Chrome 未就绪：{chrome_err or 'CDP 不可达'}"}
 
     tmp_dir_obj: Optional[tempfile.TemporaryDirectory] = None
@@ -1298,6 +1299,7 @@ def publish_long_article(
             err = _proc_error_text(dry_res)
             _record("error", f"长文 dry-run 校验失败：{err}", err)
             return {"status": "error", "ok": False, "post_id": pid, "title": title,
+                    "reason": "dry_run_failed", "submitted": False,
                     "error": f"dry-run 校验失败：{err}"}
 
         pub_cmd = build_article_command(title, md_path, publish_id=publish_id, dry_run=False)
@@ -1311,7 +1313,11 @@ def publish_long_article(
                 (err_clip, now_s, pid),
             )
             conn.commit()
-            if _looks_login_invalid(err):
+            login_invalid = _looks_login_invalid(err)
+            returncode = res.get("returncode")
+            # orbit article 退出码 2 = 发布前校验/门禁/登录检查未通过 → 请求尚未提交
+            submitted = not (returncode == 2)
+            if login_invalid:
                 try:
                     health_mod.set_login_wait(
                         conn,
@@ -1319,13 +1325,23 @@ def publish_long_article(
                         timeout_min=health_mod.login_wait_timeout_min(conn),
                         source=f"publish_article:{pid}",
                         started_by_us=bool(chrome_used and not was_running),
-                        detail="登录态失效（长文发布）",
+                        detail=f"登录态失效（长文发布）：{_clip(err, 160)}",
                     )
                 except Exception:  # noqa: BLE001
                     pass
+            if login_invalid:
+                reason = "login_invalid"
+            elif returncode == 2:
+                reason = "blocked_before_publish"
+            else:
+                reason = "publish_failed"
             _record("error", f"长文发布失败：{err}", err)
             return {"status": "error", "ok": False, "post_id": pid, "title": title,
-                    "error": f"发布失败：{err}"}
+                    "reason": reason, "submitted": submitted,
+                    "login_invalid": login_invalid,
+                    # 登录失效时 stop_chrome 会因等待登录状态跳过关闭，窗口留给用户登录
+                    "chrome_kept": bool(login_invalid and chrome_used),
+                    "error": err}
     finally:
         if tmp_dir_obj is not None:
             try:

@@ -1482,13 +1482,46 @@ def _callback_pre_ack_text(conn: sqlite3.Connection, data: str) -> Optional[str]
     return None
 
 
+def _long_approve_failure_reply(pid: int, res: Mapping[str, Any]) -> BotReply:
+    """长文发布失败回复：写清具体原因 + 下一步操作，并直接附上重试/改短帖/不发按钮。"""
+    err = str(res.get("error") or "未知错误").strip()
+    lines = [
+        f"❌ 长文 #{pid} 发布失败，帖子保持待审核（正文未丢）",
+        f"具体原因：{err}",
+    ]
+    if res.get("submitted") is False:
+        lines.append("当前状态：发布前校验未通过，尚未提交到 OKX，不会产生重复发布。")
+    if res.get("login_invalid"):
+        lines.append(
+            "怎么办：OKX 登录态失效。请到自动化 Chrome 窗口登录 okx.com，"
+            "登录成功后点下方「🔁 重试发布」（原审核消息的按钮也能点）。"
+        )
+        if res.get("chrome_kept"):
+            lines.append("自动化 Chrome 已保留打开，可直接在窗口里登录。")
+    else:
+        lines.append(
+            "怎么办：按上面的原因处理后再点「🔁 重试发布」；"
+            "也可以点「✂️ 改短帖自动发」压成短帖走自动发布，或点「❌ 不发」放弃。"
+        )
+    markup = {
+        "inline_keyboard": [
+            [{"text": "🔁 重试发布", "callback_data": f"post:approve:{pid}"}],
+            [
+                {"text": "✂️ 改短帖自动发", "callback_data": f"post:shorten:{pid}"},
+                {"text": "❌ 不发", "callback_data": f"post:reject:{pid}"},
+            ],
+        ]
+    }
+    return BotReply("\n".join(lines), markup)
+
+
 def _handle_post_approve(
     conn: sqlite3.Connection,
     config: Config,
     raw_id: str,
     *,
     runner: Optional[Callable[..., Any]] = None,
-) -> str:
+) -> Any:
     """长文审核「✅ 通过并发布」：走 orbit article 长文通道发布。"""
     try:
         pid = int(raw_id)
@@ -1511,10 +1544,7 @@ def _handle_post_approve(
     if res.get("ok"):
         cid = res.get("content_id") or "（未解析到 contentId）"
         return f"✅ 长文 #{pid} 已发布：{res.get('title') or ''}（contentId={cid}）"
-    return (
-        f"❌ 长文 #{pid} 发布失败：{res.get('error') or '未知错误'}"
-        f"（保持待审核，可再点按钮重试；/skip {pid} 可跳过）"
-    )
+    return _long_approve_failure_reply(pid, res)
 
 
 def _handle_post_reject(conn: sqlite3.Connection, config: Config, raw_id: str) -> str:

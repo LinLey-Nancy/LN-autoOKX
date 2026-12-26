@@ -19,6 +19,7 @@ from automation import capture as capture_mod
 from automation import cli as cli_mod
 from automation import db as dbmod
 from automation import digest as digest_mod
+from automation import health as health_mod
 from automation import metrics as metrics_mod
 from automation import pipeline as pipeline_mod
 from automation import prompts_loader
@@ -2052,6 +2053,66 @@ class TestLongPostReviewFlow(unittest.TestCase):
                 conn, cfg, f"post:approve:{pid}", runner=_article_runner("96500000000001"),
             )
             self.assertIn("已发布过", str(reply2))
+
+    def test_approve_failure_reply_shows_reason_and_retry_buttons(self):
+        # 失败回复必须带出底层报错原因 + 下一步按钮（重试发布 / 改短帖自动发 / 不发）
+        def failing_runner(cmd, cwd=None, env=None, timeout=None):
+            if "--dry-run" in cmd:
+                return SimpleNamespace(returncode=0, stdout="(dry-run：未发送)\n", stderr="")
+            return SimpleNamespace(
+                returncode=2,
+                stdout="读取发帖门禁失败（orbit_account_state not ok）：code=805 Token verification failed\n",
+                stderr="",
+            )
+
+        with temp_env() as (root, cfg, conn):
+            pid = _make_long_pending_post(conn)
+            reply = tg_bot_mod._handle_callback_query(
+                conn, cfg, f"post:approve:{pid}", runner=failing_runner,
+            )
+            self.assertIsInstance(reply, tg_bot_mod.BotReply)
+            text = str(reply)
+            self.assertTrue(text.startswith("❌"))
+            self.assertIn("code=805", text)
+            self.assertIn("Token verification failed", text)
+            self.assertIn("登录态失效", text)
+            self.assertIn("尚未提交到 OKX", text)
+            cbs = self._callbacks(reply.reply_markup)
+            self.assertIn(f"post:approve:{pid}", cbs)
+            self.assertIn(f"post:shorten:{pid}", cbs)
+            self.assertIn(f"post:reject:{pid}", cbs)
+            row = conn.execute(
+                "SELECT status, post_kind, approval_status, last_error FROM posts WHERE id = ?", (pid,)
+            ).fetchone()
+            self.assertEqual(row["status"], "ready")
+            self.assertEqual(row["post_kind"], "long")
+            self.assertEqual(row["approval_status"], "pending")
+            self.assertIn("code=805", row["last_error"])
+            self.assertIsNotNone(health_mod.get_login_wait(conn))
+
+    def test_approve_failure_reply_non_login_has_guidance(self):
+        def failing_runner(cmd, cwd=None, env=None, timeout=None):
+            if "--dry-run" in cmd:
+                return SimpleNamespace(returncode=0, stdout="(dry-run：未发送)\n", stderr="")
+            return SimpleNamespace(
+                returncode=2,
+                stdout="发帖门禁未通过：blockReason=profile_incomplete（资料不完整：需要非默认昵称 + 简介）\n",
+                stderr="",
+            )
+
+        with temp_env() as (root, cfg, conn):
+            pid = _make_long_pending_post(conn)
+            reply = tg_bot_mod._handle_callback_query(
+                conn, cfg, f"post:approve:{pid}", runner=failing_runner,
+            )
+            text = str(reply)
+            self.assertTrue(text.startswith("❌"))
+            self.assertIn("profile_incomplete", text)
+            self.assertIn("资料不完整", text)
+            self.assertNotIn("登录态失效", text)
+            self.assertIn("按上面的原因处理", text)
+            self.assertIsNone(health_mod.get_login_wait(conn))
+            self.assertIn(f"post:approve:{pid}", self._callbacks(reply.reply_markup))
 
     def test_shorten_callback_compresses_to_short_ready(self):
         with temp_env() as (root, cfg, conn):

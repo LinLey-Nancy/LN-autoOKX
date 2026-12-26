@@ -2,6 +2,7 @@
 """cli 辅助函数单测：detail 字段映射、lint、publishId 提取、brief_post 透传。"""
 
 import unittest
+from unittest.mock import patch
 
 from orbit import api, cli
 
@@ -121,6 +122,47 @@ class TestPluginValidation(unittest.TestCase):
         card[0]["deepLink"] = "okx://exchange/miniapp?eventId=999"
         errs, _ = cli._validate_plugin_list(card)
         self.assertIn("eventId", " ".join(errs))
+
+
+class TestCheckCanPost(unittest.TestCase):
+    """发帖门禁报错必须带出底层原因（code/msg 或 blockReason 中文说明）。"""
+
+    def test_ok(self):
+        with patch.object(cli.bridge, "orbit_account_state",
+                          return_value={"ok": True, "canPost": True}):
+            ok, msg = cli._check_can_post()
+        self.assertTrue(ok)
+        self.assertEqual(msg, "")
+
+    def test_not_ok_includes_error_detail(self):
+        st = {"ok": False, "error": {"ok": False, "code": "805", "msg": "Token verification failed"}}
+        with patch.object(cli.bridge, "orbit_account_state", return_value=st):
+            ok, msg = cli._check_can_post()
+        self.assertFalse(ok)
+        self.assertIn("读取发帖门禁失败", msg)
+        self.assertIn("code=805", msg)
+        self.assertIn("Token verification failed", msg)
+
+    def test_not_ok_with_string_error(self):
+        st = {"ok": False, "error": "页面 profile 未就绪"}
+        with patch.object(cli.bridge, "orbit_account_state", return_value=st):
+            ok, msg = cli._check_can_post()
+        self.assertFalse(ok)
+        self.assertIn("页面 profile 未就绪", msg)
+
+    def test_block_reason_with_text(self):
+        st = {"ok": True, "canPost": False, "blockReason": "profile_incomplete"}
+        with patch.object(cli.bridge, "orbit_account_state", return_value=st):
+            ok, msg = cli._check_can_post()
+        self.assertFalse(ok)
+        self.assertIn("blockReason=profile_incomplete", msg)
+        self.assertIn("资料不完整", msg)
+
+    def test_exception_keeps_message(self):
+        with patch.object(cli.bridge, "orbit_account_state", side_effect=RuntimeError("CDP 超时")):
+            ok, msg = cli._check_can_post()
+        self.assertFalse(ok)
+        self.assertIn("CDP 超时", msg)
 
 
 class TestBriefPost(unittest.TestCase):

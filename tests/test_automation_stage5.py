@@ -668,6 +668,68 @@ class TestPublisher(unittest.TestCase):
             self.assertEqual(res4["status"], "blocked")
             self.assertEqual(res4["reason"], "not_pending")
 
+    def test_publish_long_article_login_failure_sets_login_wait(self):
+        # 门禁读取失败带出底层 805 原因：识别为登录失效 → 写等待登录状态，帖子保持 ready/pending
+        def failing_runner(cmd, cwd=None, env=None, timeout=None):
+            if "--dry-run" in cmd:
+                return SimpleNamespace(returncode=0, stdout="(dry-run：未发送)\n", stderr="")
+            return SimpleNamespace(
+                returncode=2,
+                stdout="读取发帖门禁失败（orbit_account_state not ok）：code=805 Token verification failed\n",
+                stderr="",
+            )
+
+        with temp_env() as (root, cfg, conn):
+            pid = self._ready_post(
+                conn, post_kind="long", approval_status="pending",
+                final_text="长文正文" * 150, article_title="年末最后一周清单",
+            )
+            res = publisher_mod.publish_long_article(
+                conn, cfg, pid, runner=failing_runner, api_client=FakeApi(), now=NOW,
+            )
+            self.assertFalse(res["ok"])
+            self.assertEqual(res["status"], "error")
+            self.assertEqual(res["reason"], "login_invalid")
+            self.assertTrue(res["login_invalid"])
+            self.assertFalse(res["submitted"])
+            self.assertIn("code=805", res["error"])
+            self.assertIn("Token verification failed", res["error"])
+            state = health_mod.get_login_wait(conn)
+            self.assertIsNotNone(state)
+            self.assertIn("publish_article", str(state.get("source")))
+            row = conn.execute(
+                "SELECT status, approval_status, last_error FROM posts WHERE id = ?", (pid,)
+            ).fetchone()
+            self.assertEqual(row["status"], "ready")
+            self.assertEqual(row["approval_status"], "pending")
+            self.assertIn("code=805", row["last_error"])
+
+    def test_publish_long_article_non_login_gate_failure_no_login_wait(self):
+        # 门禁拦截（如资料不完整）不是登录问题：不写等待登录状态，但报错要带 blockReason 说明
+        def failing_runner(cmd, cwd=None, env=None, timeout=None):
+            if "--dry-run" in cmd:
+                return SimpleNamespace(returncode=0, stdout="(dry-run：未发送)\n", stderr="")
+            return SimpleNamespace(
+                returncode=2,
+                stdout="发帖门禁未通过：blockReason=profile_incomplete（资料不完整：需要非默认昵称 + 简介）\n",
+                stderr="",
+            )
+
+        with temp_env() as (root, cfg, conn):
+            pid = self._ready_post(
+                conn, post_kind="long", approval_status="pending",
+                final_text="长文正文" * 150, article_title="年末最后一周清单",
+            )
+            res = publisher_mod.publish_long_article(
+                conn, cfg, pid, runner=failing_runner, api_client=FakeApi(), now=NOW,
+            )
+            self.assertFalse(res["ok"])
+            self.assertEqual(res["reason"], "blocked_before_publish")
+            self.assertFalse(res["login_invalid"])
+            self.assertFalse(res["submitted"])
+            self.assertIn("profile_incomplete", res["error"])
+            self.assertIsNone(health_mod.get_login_wait(conn))
+
     def test_gate_topic_dead(self):
         with temp_env() as (root, cfg, conn):
             self._auto_settings(conn)

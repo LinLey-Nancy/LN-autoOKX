@@ -1175,16 +1175,42 @@ def _validate_plugin_list(plugin_list: Any) -> tuple:
     return errors, warnings
 
 
+def _account_state_error_detail(st: dict) -> str:
+    """把 orbit_account_state 的 error 字段压成一行可读原因（如 code=805 msg=Token verification failed）。"""
+    err = st.get("error")
+    if isinstance(err, dict):
+        code = str(err.get("code") or "").strip()
+        msg = str(err.get("msg") or err.get("message") or "").strip()
+        parts = []
+        if code:
+            parts.append(f"code={code}")
+        if msg:
+            parts.append(msg)
+        if parts:
+            return " ".join(parts)
+    if err not in (None, ""):
+        return str(err)
+    return ""
+
+
 def _check_can_post() -> tuple:
-    """OrbitGuard 门禁（发帖/长文真实发布前调用）；返回 (ok, message)。"""
+    """OrbitGuard 门禁（发帖/长文真实发布前调用）；返回 (ok, message)。
+
+    失败时 message 必须带上底层原因（接口 code/msg 或 blockReason 中文说明），
+    否则 TG 等调用方看不出是登录失效、资料不完整还是接口抖动。
+    """
     try:
         st = bridge.orbit_account_state()
     except Exception as e:  # noqa: BLE001
         return False, f"读取发帖门禁失败：{e}"
     if not st.get("ok"):
-        return False, "读取发帖门禁失败（orbit_account_state not ok）"
+        detail = _account_state_error_detail(st)
+        base = "读取发帖门禁失败（orbit_account_state not ok）"
+        return False, f"{base}：{detail}" if detail else base
     if not st.get("canPost"):
-        return False, f"发帖门禁未通过：blockReason={st.get('blockReason')}"
+        reason = st.get("blockReason")
+        text = _BLOCK_REASON_TEXT.get(str(reason or ""), "")
+        return False, f"发帖门禁未通过：blockReason={reason}" + (f"（{text}）" if text else "")
     return True, ""
 
 
