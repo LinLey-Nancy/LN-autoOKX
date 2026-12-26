@@ -13,13 +13,17 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
+from automation import capture as capture_mod
 from automation import db as dbmod
 from automation import digest as digest_mod
 from automation import health as health_mod
 from automation import media as media_mod
+from automation import pipeline as pipeline_mod
 from automation import publisher as publisher_mod
 from automation import replies as replies_mod
 from automation import scheduler as scheduler_mod
+from automation import tg_bot as tg_bot_mod
+from automation import traffic as traffic_mod
 from automation.config import load_config, parse_datetime, to_iso
 from automation.llm import LLMResult
 
@@ -517,6 +521,152 @@ class TestPublisher(unittest.TestCase):
             self.assertEqual(res2["reason"], "cannot_post")
             row2 = conn.execute("SELECT status FROM posts WHERE id=?", (pid,)).fetchone()
             self.assertEqual(row2["status"], "ready")
+
+    def test_publish_login_invalid_keeps_chrome_and_marks_wait(self):
+        # 真实发布路径（确保 Chrome 可用）：登录失效 → 不关 Chrome + 进入等待登录状态
+        with temp_env() as (root, cfg, conn):
+            self._auto_settings(conn)
+            pid = self._ready_post(conn)
+            started, stopped = [], []
+            state = {"running": False}
+
+            def starter(cfg_):
+                started.append(1)
+                state["running"] = True
+
+            def checker(cfg_):
+                return state["running"]
+
+            bad_health = lambda cfg_: {
+                "name": "orbit_login",
+                "status": "error",
+                "detail": "未登录 OKX（805 Token verification failed）",
+                "raw": {"logged_in": False, "token_invalid_805": True, "can_post": None},
+            }
+            res = publisher_mod.publish_post(
+                conn, cfg, pid, runner=FakeRunner(), api_client=FakeApi(),
+                health_checker=bad_health, readback_delay_sec=0, now=NOW,
+                chrome_checker=checker, chrome_starter=starter,
+                chrome_stopper=lambda c: stopped.append(1),
+            )
+            self.assertEqual(res["status"], "blocked")
+            self.assertEqual(res["reason"], "login_invalid")
+            self.assertEqual(started, [1])
+            self.assertEqual(stopped, [])  # 不关 Chrome：留给用户登录
+            wait = health_mod.get_login_wait(conn)
+            self.assertIsNotNone(wait)
+            self.assertTrue(wait["started_by_us"])
+            self.assertEqual(wait["source"], f"publish:{pid}")
+            self.assertIn("Chrome 已保留打开", " ".join(res["errors"]))
+            row = conn.execute("SELECT status FROM posts WHERE id=?", (pid,)).fetchone()
+            self.assertEqual(row["status"], "ready")
+
+            # 下一次 tick 重试发布仍失败：不重置等待截止时间（避免永远超不了时）
+            res_retry = publisher_mod.publish_post(
+                conn, cfg, pid, runner=FakeRunner(), api_client=FakeApi(),
+                health_checker=bad_health, readback_delay_sec=0,
+                now="2026-12-25T10:05:00+08:00",
+                chrome_checker=checker, chrome_stopper=lambda c: stopped.append(1),
+            )
+            self.assertEqual(res_retry["reason"], "login_invalid")
+            wait_after = health_mod.get_login_wait(conn)
+            self.assertEqual(wait_after["since"], wait["since"])
+            self.assertEqual(wait_after["deadline"], wait["deadline"])
+            self.assertEqual(stopped, [])
+
+    def test_long_post_pending_approval_blocked_by_publish_gate(self):
+        # 长文待审核：短帖自动发布门禁必须拦截（awaiting_approval），不能自动发出
+        with temp_env() as (root, cfg, conn):
+            self._auto_settings(conn)
+            pid = self._ready_post(
+                conn, post_kind="long", approval_status="pending",
+                final_text="长文正文" * 150, article_title="测试长文标题",
+            )
+            runner = FakeRunner()
+            res = publisher_mod.publish_post(
+                conn, cfg, pid, runner=runner, api_client=FakeApi(),
+                health_checker=good_health_checker, readback_delay_sec=0, now=NOW,
+            )
+            self.assertEqual(res["status"], "blocked")
+            self.assertEqual(res["reason"], "awaiting_approval")
+            self.assertEqual(runner.calls, [])
+            row = conn.execute("SELECT status, approval_status FROM posts WHERE id=?", (pid,)).fetchone()
+            self.assertEqual(row["status"], "ready")
+            self.assertEqual(row["approval_status"], "pending")
+
+    def test_publish_long_article_approve_flow_and_failures(self):
+        class ArticleFakeRunner(FakeRunner):
+            def __call__(self, cmd, cwd=None, env=None, timeout=None):
+                self.calls.append(list(cmd))
+                if "--dry-run" in cmd:
+                    return SimpleNamespace(returncode=0, stdout="(dry-run：未发送)\n", stderr="")
+                out = '== 响应 ==\n{"ok": true, "data": {"contentId": "999"}}\ncontentId=999\n'
+                return SimpleNamespace(returncode=0, stdout=out, stderr="")
+
+        with temp_env() as (root, cfg, conn):
+            pid = self._ready_post(
+                conn, post_kind="long", approval_status="pending",
+                final_text="长文正文" * 150, article_title="年末最后一周清单",
+                summary="年末清单：把关键位放进同一张表",
+            )
+            runner = ArticleFakeRunner()
+            res = publisher_mod.publish_long_article(
+                conn, cfg, pid, runner=runner, api_client=FakeApi(), now=NOW,
+            )
+            self.assertTrue(res["ok"])
+            self.assertEqual(res["status"], "published")
+            self.assertEqual(res["content_id"], "999")
+            self.assertEqual(res["title"], "年末最后一周清单")
+            # dry-run 与 --yes 两次调用，publish-id 复用同一个
+            self.assertEqual(len(runner.calls), 2)
+            self.assertIn("article", runner.calls[0])
+            self.assertIn("--dry-run", runner.calls[0])
+            self.assertIn("--yes", runner.calls[1])
+            self.assertNotIn("--dry-run", runner.calls[1])
+            pid_args = [
+                c[c.index("--publish-id") + 1] for c in runner.calls if "--publish-id" in c
+            ]
+            self.assertEqual(len(pid_args), 2)
+            self.assertEqual(pid_args[0], pid_args[1])
+            row = conn.execute("SELECT * FROM posts WHERE id = ?", (pid,)).fetchone()
+            self.assertEqual(row["status"], "published")
+            self.assertEqual(row["approval_status"], "approved")
+            self.assertEqual(row["content_id"], "999")
+            self.assertEqual(row["publish_id"], pid_args[0])
+            self.assertIsNotNone(row["actual_at"])
+            steps = [r["step_name"] for r in conn.execute("SELECT step_name FROM step_runs").fetchall()]
+            self.assertIn("publish_article", steps)
+
+            # 重复点「通过」：幂等返回已发布，不再调用 runner
+            calls_before = len(runner.calls)
+            res2 = publisher_mod.publish_long_article(
+                conn, cfg, pid, runner=runner, api_client=FakeApi(), now=NOW,
+            )
+            self.assertTrue(res2.get("already"))
+            self.assertEqual(len(runner.calls), calls_before)
+
+            # dry-run 失败：保持 ready/pending，返回 error
+            pid2 = self._ready_post(
+                conn, post_kind="long", approval_status="pending",
+                final_text="另一篇长文正文" * 100, article_title="失败样例",
+            )
+            def failing_runner(cmd, cwd=None, env=None, timeout=None):
+                return SimpleNamespace(returncode=1, stdout="", stderr="dry-run 模拟失败")
+            res3 = publisher_mod.publish_long_article(
+                conn, cfg, pid2, runner=failing_runner, api_client=FakeApi(), now=NOW,
+            )
+            self.assertFalse(res3["ok"])
+            self.assertEqual(res3["status"], "error")
+            self.assertIn("dry-run", res3["error"])
+            row2 = conn.execute("SELECT status, approval_status FROM posts WHERE id = ?", (pid2,)).fetchone()
+            self.assertEqual(row2["status"], "ready")
+            self.assertEqual(row2["approval_status"], "pending")
+
+            # 非待审核状态不能发布
+            pid3 = self._ready_post(conn, post_kind="long", approval_status="rejected", final_text="长文" * 100)
+            res4 = publisher_mod.publish_long_article(conn, cfg, pid3, runner=FakeRunner(), now=NOW)
+            self.assertEqual(res4["status"], "blocked")
+            self.assertEqual(res4["reason"], "not_pending")
 
     def test_gate_topic_dead(self):
         with temp_env() as (root, cfg, conn):
@@ -1196,7 +1346,7 @@ class TestScheduler(unittest.TestCase):
         return {task: self._recorder(calls, task) for task in tasks}
 
     def _seed_last_runs_now(self, conn, now_s):
-        for task in ("health", "collect", "metrics", "plan", "replies", "digest"):
+        for task in ("health", "collect", "metrics", "plan", "replies", "digest", "traffic"):
             dbmod.set_setting(conn, f"last_run_{task}", now_s)
 
     def test_tick_lock_heartbeat_and_due_tasks(self):
@@ -1398,6 +1548,36 @@ class TestScheduler(unittest.TestCase):
             )
             self.assertIn("digest", res3["executed"])
 
+    def test_tick_traffic_due_after_2230_once_per_day(self):
+        with temp_env() as (root, cfg, conn):
+            # 22:20 还没到 22:30：不执行
+            t_before = "2026-12-25T22:20:00+08:00"
+            self._seed_last_runs_now(conn, t_before)
+            dbmod.set_setting(conn, "last_run_traffic", "")
+            res0 = scheduler_mod.tick(conn, cfg, now=t_before, llm=object(), steps=self._all_steps([]))
+            self.assertNotIn("traffic", res0["executed"])
+            self.assertEqual(res0["skipped"].get("traffic"), "before_22:30")
+
+            # 22:31 到期执行一次
+            t_due = "2026-12-25T22:31:00+08:00"
+            self._seed_last_runs_now(conn, t_due)
+            dbmod.set_setting(conn, "last_run_traffic", "")
+            calls = []
+            steps = self._all_steps(calls)
+            steps["traffic"] = self._recorder(calls, "traffic")
+            res = scheduler_mod.tick(conn, cfg, now=t_due, llm=object(), steps=steps)
+            self.assertIn("traffic", res["executed"])
+            self.assertEqual([c["task"] for c in calls if c["task"] == "traffic"], ["traffic"])
+            self.assertEqual(dbmod.get_setting(conn, "last_run_traffic"), t_due)
+
+            # 当天 22:40 再 tick：不重复执行
+            t_again = "2026-12-25T22:40:00+08:00"
+            self._seed_last_runs_now(conn, t_again)
+            dbmod.set_setting(conn, "last_run_traffic", t_due)
+            res2 = scheduler_mod.tick(conn, cfg, now=t_again, llm=object(), steps=self._all_steps([]))
+            self.assertNotIn("traffic", res2["executed"])
+            self.assertEqual(res2["skipped"].get("traffic"), "already_ran_today")
+
     def test_tick_dry_run_plans_without_executing(self):
         with temp_env() as (root, cfg, conn):
             calls = []
@@ -1584,6 +1764,246 @@ class TestScheduler(unittest.TestCase):
             self.assertIsNotNone(row)
             self.assertEqual(row["status"], "ok")
 
+    def test_login_probe_keeps_chrome_when_logged_out_and_sets_wait(self):
+        # 未登录：Chrome 保留打开 + 写入等待登录状态；已登录：清状态并照常关闭
+        with temp_env() as (root, cfg, conn):
+            bad_login = lambda cfg_: {
+                "name": "orbit_login", "status": "error",
+                "detail": "未登录 OKX（805 Token verification failed）",
+                "raw": {"logged_in": False, "token_invalid_805": True, "can_post": None},
+            }
+            state = {"running": False}
+            started, stopped = [], []
+
+            def starter(c):
+                started.append(1)
+                state["running"] = True
+
+            probe = health_mod.probe_login_state(
+                conn, cfg,
+                chrome_checker=lambda c: state["running"],
+                chrome_starter=starter,
+                chrome_stopper=lambda c: stopped.append(1),
+                login_checker=bad_login,
+                now="2026-12-25T08:00:00+08:00",
+                source="morning",
+            )
+            self.assertFalse(probe["login_ok"])
+            self.assertTrue(probe["chrome_started"])
+            self.assertTrue(probe.get("chrome_kept"))
+            self.assertEqual(started, [1])
+            self.assertEqual(stopped, [])  # 未登录：不关 Chrome
+            wait = health_mod.get_login_wait(conn)
+            self.assertIsNotNone(wait)
+            self.assertEqual(wait["since"], "2026-12-25T08:00:00+08:00")
+            self.assertEqual(wait["deadline"], "2026-12-25T10:00:00+08:00")
+            self.assertEqual(wait["source"], "morning")
+            self.assertTrue(wait["started_by_us"])
+
+            # 再次巡检时已登录：清掉等待状态
+            probe2 = health_mod.probe_login_state(
+                conn, cfg,
+                chrome_checker=lambda c: True,
+                chrome_stopper=lambda c: stopped.append(1),
+                login_checker=lambda c: GOOD_HEALTH,
+                now="2026-12-25T08:30:00+08:00",
+            )
+            self.assertTrue(probe2["login_ok"])
+            self.assertIsNone(health_mod.get_login_wait(conn))
+
+    def test_login_probe_blocked_not_treated_as_logged_out(self):
+        # 已登录但被门禁拦截（canPost=False）不算「未登录」：不进入等待登录
+        with temp_env() as (root, cfg, conn):
+            blocked_health = lambda cfg_: {
+                "name": "orbit_login", "status": "warn",
+                "detail": "已登录但被 OrbitGuard 门禁拦截：KYC_NOT_PASS",
+                "raw": {"logged_in": True, "token_invalid_805": False, "can_post": False},
+            }
+            probe = health_mod.probe_login_state(
+                conn, cfg,
+                chrome_checker=lambda c: True,
+                login_checker=blocked_health,
+                now="2026-12-25T08:00:00+08:00",
+            )
+            self.assertFalse(probe["login_ok"])
+            self.assertFalse(probe.get("chrome_kept"))
+            self.assertIsNone(health_mod.get_login_wait(conn))
+
+    def test_tick_login_wait_poll_recovers_closes_chrome_and_notifies(self):
+        with temp_env() as (root, cfg, conn):
+            now_s = "2026-12-25T08:05:00+08:00"
+            self._seed_last_runs_now(conn, now_s)
+            health_mod.set_login_wait(
+                conn, now_s="2026-12-25T08:00:00+08:00",
+                source="morning", started_by_us=True, detail="未登录 OKX",
+            )
+            stopped = []
+            res = scheduler_mod.tick(
+                conn, cfg, now=now_s, llm=object(),
+                steps=self._all_steps([]),
+                chrome_checker=lambda c: True,
+                chrome_stopper=lambda c: stopped.append(1),
+                login_checker=lambda c: GOOD_HEALTH,
+            )
+            self.assertEqual(res["results"]["login_wait"]["status"], "recovered")
+            self.assertIsNone(health_mod.get_login_wait(conn))
+            self.assertEqual(stopped, [1])  # 恢复后关闭 Chrome
+            alert = conn.execute(
+                "SELECT * FROM alerts WHERE dedupe_key = ?",
+                ("login_wait_recovered:2026-12-25T08:00:00+08:00",),
+            ).fetchone()
+            self.assertIsNotNone(alert)
+            self.assertEqual(alert["level"], "info")
+            self.assertIn("登录已恢复", alert["title"])
+
+    def test_tick_login_wait_poll_waits_then_times_out(self):
+        with temp_env() as (root, cfg, conn):
+            now_s = "2026-12-25T08:05:00+08:00"
+            self._seed_last_runs_now(conn, now_s)
+            health_mod.set_login_wait(
+                conn, now_s="2026-12-25T08:00:00+08:00",
+                source="morning", started_by_us=True, detail="未登录 OKX",
+            )
+            bad_login = lambda c: {
+                "name": "orbit_login", "status": "error",
+                "detail": "未登录 OKX（805 Token verification failed）",
+                "raw": {"logged_in": False, "token_invalid_805": True, "can_post": None},
+            }
+            stopped = []
+            res = scheduler_mod.tick(
+                conn, cfg, now=now_s, llm=object(),
+                steps=self._all_steps([]),
+                chrome_checker=lambda c: True,
+                chrome_stopper=lambda c: stopped.append(1),
+                login_checker=bad_login,
+            )
+            self.assertEqual(res["results"]["login_wait"]["status"], "waiting")
+            self.assertIsNotNone(health_mod.get_login_wait(conn))  # 仍在等待
+            self.assertEqual(stopped, [])  # 窗口保持打开
+            cnt = conn.execute(
+                "SELECT COUNT(*) FROM alerts WHERE dedupe_key LIKE 'login_wait_%'"
+            ).fetchone()[0]
+            self.assertEqual(cnt, 0)  # 等待中不刷告警
+
+            # 超过截止时间 10:00 → 超时：清状态 + 关 Chrome + 告警
+            later = "2026-12-25T10:01:00+08:00"
+            self._seed_last_runs_now(conn, later)
+            res2 = scheduler_mod.tick(
+                conn, cfg, now=later, llm=object(),
+                steps=self._all_steps([]),
+                chrome_checker=lambda c: True,
+                chrome_stopper=lambda c: stopped.append(1),
+                login_checker=bad_login,
+            )
+            self.assertEqual(res2["results"]["login_wait"]["status"], "timeout")
+            self.assertIsNone(health_mod.get_login_wait(conn))
+            self.assertEqual(stopped, [1])
+            alert = conn.execute(
+                "SELECT * FROM alerts WHERE dedupe_key = ?",
+                ("login_wait_timeout:2026-12-25T08:00:00+08:00",),
+            ).fetchone()
+            self.assertIsNotNone(alert)
+            self.assertIn("超时", alert["title"])
+
+    def test_tick_login_wait_poll_ends_when_chrome_closed(self):
+        with temp_env() as (root, cfg, conn):
+            now_s = "2026-12-25T08:05:00+08:00"
+            self._seed_last_runs_now(conn, now_s)
+            health_mod.set_login_wait(
+                conn, now_s="2026-12-25T08:00:00+08:00",
+                source="morning", started_by_us=True, detail="未登录 OKX",
+            )
+            stopped = []
+            res = scheduler_mod.tick(
+                conn, cfg, now=now_s, llm=object(),
+                steps=self._all_steps([]),
+                chrome_checker=lambda c: False,
+                chrome_stopper=lambda c: stopped.append(1),
+                login_checker=lambda c: GOOD_HEALTH,
+            )
+            self.assertEqual(res["results"]["login_wait"]["status"], "chrome_closed")
+            self.assertIsNone(health_mod.get_login_wait(conn))
+            self.assertEqual(stopped, [1])  # best-effort 幂等关闭
+            alert = conn.execute(
+                "SELECT * FROM alerts WHERE dedupe_key = ?",
+                ("login_wait_chrome_closed:2026-12-25T08:00:00+08:00",),
+            ).fetchone()
+            self.assertIsNotNone(alert)
+
+    def test_stop_chrome_skips_while_login_wait_active(self):
+        with temp_env() as (root, cfg, conn):
+            stopped = []
+            stopper = lambda c: stopped.append(1)
+            health_mod.set_login_wait(
+                conn, now_s=health_mod.now_iso(cfg.tz), timeout_min=120,
+                source="morning", started_by_us=True, detail="未登录 OKX",
+            )
+            self.assertTrue(capture_mod.login_wait_active(cfg))
+            self.assertFalse(capture_mod.stop_chrome(cfg, chrome_stopper=stopper))
+            self.assertEqual(stopped, [])  # 等待登录期间不关浏览器
+            # force=True 强制关闭不受影响
+            self.assertTrue(capture_mod.stop_chrome(cfg, chrome_stopper=stopper, force=True))
+            self.assertEqual(stopped, [1])
+            # 状态已过期：照常关闭
+            conn.execute(
+                "UPDATE settings SET value = ? WHERE key = ?",
+                (json.dumps({
+                    "since": "2020-01-01T00:00:00+08:00",
+                    "deadline": "2020-01-01T02:00:00+08:00",
+                    "source": "x", "started_by_us": True, "detail": "",
+                }), "login_wait_state"),
+            )
+            conn.commit()
+            self.assertFalse(capture_mod.login_wait_active(cfg))
+            self.assertTrue(capture_mod.stop_chrome(cfg, chrome_stopper=stopper))
+            self.assertEqual(stopped, [1, 1])
+
+    def test_tick_skips_pending_long_post_in_publish_loop(self):
+        # 长文待审核（approval_status=pending）不进入自动发布循环
+        with temp_env() as (root, cfg, conn):
+            now_s = "2026-12-25T10:10:00+08:00"
+            self._seed_last_runs_now(conn, now_s)
+            pid = insert_post(
+                conn, post_date="2026-12-25", status="ready",
+                target_at="2026-12-25T10:00:00+08:00",
+                post_kind="long", approval_status="pending",
+                final_text="长文正文" * 150, article_title="待审核长文",
+                ending_type="陈述", has_images=0, source_origin="auto",
+            )
+            res = scheduler_mod.tick(
+                conn, cfg, now=now_s, llm=object(), steps=self._all_steps([]),
+            )
+            self.assertNotIn("publish", res["executed"])
+            self.assertEqual(res["skipped"].get("publish"), "no_due_ready_post")
+            row = conn.execute("SELECT status, approval_status FROM posts WHERE id=?", (pid,)).fetchone()
+            self.assertEqual(row["status"], "ready")
+            self.assertEqual(row["approval_status"], "pending")
+
+    def test_default_prepare_step_notifies_long_review(self):
+        with temp_env() as (root, cfg, conn):
+            with patch.object(
+                pipeline_mod, "run_prepare",
+                return_value={"status": "ok", "post_id": 52, "approval_status": "pending",
+                              "article_title": "标题"},
+            ), patch.object(
+                tg_bot_mod, "send_long_review_notification",
+                return_value={"status": "ok", "message_id": 1},
+            ) as mock_send:
+                res = scheduler_mod.default_prepare_step(conn, cfg, llm=object(), post_id=52)
+                self.assertEqual(res["review_notification"], {"status": "ok", "message_id": 1})
+                mock_send.assert_called_once_with(conn, cfg, 52)
+
+            # 普通短帖 prepare：不推长文审核消息
+            with patch.object(
+                pipeline_mod, "run_prepare",
+                return_value={"status": "ok", "post_id": 49},
+            ), patch.object(
+                tg_bot_mod, "send_long_review_notification", return_value={"status": "ok"},
+            ) as mock_send2:
+                res2 = scheduler_mod.default_prepare_step(conn, cfg, llm=object(), post_id=49)
+                mock_send2.assert_not_called()
+                self.assertNotIn("review_notification", res2)
+
     def test_tick_comment_sync_and_replies_for_new_comment(self):
         with temp_env() as (root, cfg, conn):
             self._seed_last_runs_now(conn, self.MORNING)
@@ -1621,6 +2041,77 @@ class TestScheduler(unittest.TestCase):
             self.assertEqual(rc, 0)
             self.assertEqual(mock_tick.call_count, 1)
             self.assertEqual(mock_tick.call_args.kwargs.get("llm") is not None, True)
+
+
+class TestDailyTraffic(unittest.TestCase):
+    def test_build_daily_traffic_live_and_alert(self):
+        with temp_env() as (root, cfg, conn):
+            pid = insert_post(
+                conn, post_date="2026-12-26", status="published", content_id="C-TRAFFIC-1",
+                actual_at="2026-12-26T14:41:50+08:00", summary="周末 BTC/ETH 关键位速评",
+            )
+            # 昨天的帖子不计入今日流量
+            insert_post(
+                conn, post_date="2026-12-25", status="published", content_id="C-OLD",
+                actual_at="2026-12-25T10:00:00+08:00", summary="昨天的帖子",
+            )
+            res = traffic_mod.build_daily_traffic(
+                conn, cfg, now="2026-12-26T22:31:00+08:00",
+                api_client=FakeApi(), notify=True,
+            )
+            self.assertEqual(res["status"], "ok")
+            self.assertEqual([it["post_id"] for it in res["items"]], [pid])
+            it = res["items"][0]
+            self.assertEqual(it["source"], "live")
+            self.assertEqual(it["view_count"], 100)
+            self.assertEqual(it["like_count"], 5)
+            self.assertEqual(it["comment_num"], 2)
+            self.assertEqual(it["quote_num"], 1)
+            self.assertIn(f"#{pid} 14:41", res["text"])
+            self.assertIn("阅读 100", res["text"])
+            self.assertIn("合计：阅读 100 · 赞 5 · 评论 2 · 转发 1", res["text"])
+            alert = conn.execute(
+                "SELECT * FROM alerts WHERE dedupe_key=?", ("traffic_daily:2026-12-26",)
+            ).fetchone()
+            self.assertIsNotNone(alert)
+            self.assertEqual(alert["level"], "info")
+            self.assertEqual(alert["channel"], "telegram")
+            self.assertEqual(alert["title"], "每日流量 2026-12-26")
+            self.assertEqual(alert["body"], res["text"])
+
+    def test_build_daily_traffic_falls_back_to_snapshot_and_empty_day(self):
+        with temp_env() as (root, cfg, conn):
+            pid = insert_post(
+                conn, post_date="2026-12-26", status="published", content_id="C-SNAP",
+                actual_at="2026-12-26T15:07:44+08:00", summary="量能复盘",
+            )
+            conn.execute(
+                "INSERT INTO post_metrics(content_id, snapshot_label, captured_at, "
+                "view_count, like_count, comment_num, quote_num) VALUES (?,?,?,?,?,?,?)",
+                ("C-SNAP", "15m", "2026-12-26T15:22:00+08:00", 12, 3, 1, 0),
+            )
+            conn.commit()
+
+            class BrokenApi:
+                def content_detail(self, cid):
+                    raise RuntimeError("网络失败")
+
+            res = traffic_mod.build_daily_traffic(
+                conn, cfg, now="2026-12-26T22:31:00+08:00",
+                api_client=BrokenApi(), notify=False,
+            )
+            self.assertEqual(res["items"][0]["post_id"], pid)
+            self.assertEqual(res["items"][0]["source"], "snapshot")
+            self.assertEqual(res["items"][0]["view_count"], 12)
+            self.assertIn("最近快照", res["text"])
+            self.assertIsNone(res["alert_id"])  # notify=False 不写告警
+
+            # 空的一天
+            res_empty = traffic_mod.build_daily_traffic(
+                conn, cfg, now="2026-12-27T22:31:00+08:00", api_client=FakeApi(),
+            )
+            self.assertEqual(res_empty["items"], [])
+            self.assertIn("还没有已发布帖子", res_empty["text"])
 
 
 if __name__ == "__main__":

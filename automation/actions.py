@@ -571,6 +571,7 @@ def list_posts(
                p.ending_type, p.has_images, p.image_paths_json, p.prediction_event_id,
                p.topic_source, p.first_hand_note, p.summary, p.content_id, p.publish_id,
                p.review_state, p.last_error, p.source_origin, p.created_at, p.updated_at,
+               p.post_kind, p.article_title, p.approval_status,
                (SELECT COUNT(*) FROM post_metrics m WHERE {metric_match}) AS metrics_count,
                (SELECT m.id FROM post_metrics m WHERE {metric_match}
                 ORDER BY m.captured_at DESC, m.id DESC LIMIT 1) AS latest_metric_id

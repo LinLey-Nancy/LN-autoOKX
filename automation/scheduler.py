@@ -9,14 +9,19 @@ tick(conn, config, *, dry_run=False, now=None, llm=None, ...)：
   comments_sync 每 2 分钟心跳时检查：已发帖按 10m/20m/1h/2h/5h/8h/24h 档位抓评论（最多 24 小时）/
   plan 每天过 quiet_end+15 分钟且今日尚无计划、未暂停时一次 /
   morning 每天 08:00 后一次（TG 已配置时）：推送今日排期/已发布列表，并主动巡检
-    登录态（必要时启动 Agent Chrome，巡检后关闭；登录失效/未登录单独发告警）/
-  prepare 对 planned 且距 target_at ≤25 分钟帖子跑一次 prepare（每次最多 1 篇）/
+    登录态（必要时启动 Agent Chrome；已登录则巡检后关闭；未登录则保留 Chrome 并
+    进入等待登录状态，之后每个 tick 轮询一次：检测到登录成功 → 补发恢复通知并
+    关闭 Chrome，后续任务照常调度；超时或 Chrome 被关 → 关闭并告警）/
+  prepare 对 planned 且距 target_at ≤25 分钟帖子跑一次 prepare（每次最多 1 篇；
+    长文 post_kind=long 通过后停在待人工审核：推 TG 全文 + 通过并发布/不发/改短帖按钮，
+    不入自动发布循环）/
   publish 对 ready 且 target_at <= now 的帖子调用 publish_post（内部仍有全部门禁）；
     若到期 ready 帖 has_images=1 且 image_paths_json 为空，会先尝试 capture_for_post 自动截图
     （至少 2 张合格才生效；截图期间不关 Chrome，供紧随其后的发布复用），
     截图失败或不足 2 张则跳过本次发布并写告警；
   replies 每 10 分钟分类 + 执行到期回复 /
   digest 每天 22:15 后一次（含 notify=True）/
+  traffic 每天 22:30 后一次：汇总当天已发帖子的流量（阅读/赞/评论/转发）写入 TG 告警队列 /
   tg 已配置时每次 tick flush_alerts，tg_bot_enabled='1' 时短轮询 run_once。
 
 run_loop(config, interval_sec=60, max_iterations=None) 提供前台常驻循环
@@ -45,6 +50,7 @@ from . import pipeline as pipeline_mod
 from . import publisher as publisher_mod
 from . import replies as replies_mod
 from . import tg_bot as tg_bot_mod
+from . import traffic as traffic_mod
 from .config import (
     Config,
     get_tz,
@@ -71,10 +77,11 @@ INTERVAL_TASKS: Dict[str, int] = {
 }
 TASK_ORDER: Tuple[str, ...] = (
     "health", "collect", "metrics", "comments_sync", "plan", "morning", "prepare",
-    "publish", "replies", "digest", "tg",
+    "publish", "replies", "digest", "traffic", "tg",
 )
 PREPARE_LOOKAHEAD_MIN = 25
 DIGEST_AFTER_MIN = 22 * 60 + 15  # 22:15
+TRAFFIC_REPORT_AFTER_MIN = 22 * 60 + 30  # 22:30 每日流量晚报（发 TG）
 MORNING_REPORT_AFTER_MIN = 8 * 60  # 08:00
 PLAN_AFTER_QUIET_END_MIN = 15
 PLAN_RETRY_COOLDOWN_SEC = 30 * 60  # 排期失败后冷却 30 分钟再自动重试
@@ -319,6 +326,13 @@ def _select_publish_posts(conn: sqlite3.Connection, config: Config, now_dt: date
     ).fetchall()
     due: List[Tuple[datetime, int, sqlite3.Row]] = []
     for row in rows:
+        # 长文待人工审核（approval_status=pending）：不在自动发布循环里处理，
+        # 由 TG 审核按钮「通过并发布」走 orbit article 通道。
+        if (
+            str(_row_get(row, "post_kind") or "short").strip().lower() == "long"
+            and str(_row_get(row, "approval_status") or "").strip().lower() == "pending"
+        ):
+            continue
         target = parse_datetime(_row_get(row, "target_at"), tz_name)
         if target is None:
             continue
@@ -334,6 +348,23 @@ def _digest_due(conn: sqlite3.Connection, config: Config, now_dt: datetime) -> T
         return False, "before_22:15"
     today = now_dt.strftime("%Y-%m-%d")
     last = _last_run(conn, "digest")
+    if last is not None:
+        try:
+            last_local = last.astimezone(get_tz(getattr(config, "tz", None)))
+        except Exception:  # noqa: BLE001
+            last_local = last
+        if last_local.strftime("%Y-%m-%d") == today:
+            return False, "already_ran_today"
+    return True, "due"
+
+
+def _traffic_due(conn: sqlite3.Connection, config: Config, now_dt: datetime) -> Tuple[bool, str]:
+    """每日流量晚报：每天 22:30 后一次（发 TG）。"""
+    minute_of_day = now_dt.hour * 60 + now_dt.minute
+    if minute_of_day < TRAFFIC_REPORT_AFTER_MIN:
+        return False, "before_22:30"
+    today = now_dt.strftime("%Y-%m-%d")
+    last = _last_run(conn, "traffic")
     if last is not None:
         try:
             last_local = last.astimezone(get_tz(getattr(config, "tz", None)))
@@ -451,11 +482,43 @@ def default_prepare_step(conn: sqlite3.Connection, config: Config, **ctx: Any) -
         return {"status": "skipped", "reason": "no_llm", "post_id": post_id}
     if post_id is None:
         return {"status": "skipped", "reason": "no_post", "post_id": None}
-    return pipeline_mod.run_prepare(
+    res = pipeline_mod.run_prepare(
         conn, config, llm, int(post_id),
         market_fetcher=ctx.get("market_fetcher"),
         api_client=ctx.get("api_client"),
     )
+    # 长文（post_kind=long）：prepare 通过后停在「待审核」，推 TG 全文 + 通过/不发/改短帖按钮；
+    # 不点按钮就不会发（发布循环也会跳过 pending 长文）。
+    if (
+        isinstance(res, Mapping)
+        and res.get("status") == "ok"
+        and str(res.get("approval_status") or "") == "pending"
+    ):
+        try:
+            notify = tg_bot_mod.send_long_review_notification(conn, config, res.get("post_id") or post_id)
+        except Exception as e:  # noqa: BLE001
+            notify = {"status": "error", "error": f"{type(e).__name__}: {e}"}
+        res = dict(res)
+        res["review_notification"] = notify
+        # 审核消息推送失败兜底：走普通告警提醒去 /today → 查看正文（详情里有同样的审核按钮）
+        if isinstance(notify, Mapping) and notify.get("status") == "error":
+            try:
+                pid_val = int(res.get("post_id") or post_id)
+                dbmod.enqueue_alert(
+                    conn,
+                    f"long_review_notify_failed:{pid_val}",
+                    level="warn",
+                    title=f"长文待审核（TG 审核消息未送达）：post #{pid_val}",
+                    body=(
+                        f"长文 #{pid_val} 已写好并停在待审核，但审核消息推送失败："
+                        f"{notify.get('error')}。请发 /today → 查看正文 → 点「通过并发布 / 不发」。"
+                    ),
+                    channel="telegram",
+                    now=ctx.get("now") or None,
+                )
+            except Exception:  # noqa: BLE001
+                pass
+    return res
 
 
 def default_publish_step(conn: sqlite3.Connection, config: Config, **ctx: Any) -> Dict[str, Any]:
@@ -504,8 +567,21 @@ def default_digest_step(conn: sqlite3.Connection, config: Config, **ctx: Any) ->
     )
 
 
+def default_traffic_step(conn: sqlite3.Connection, config: Config, **ctx: Any) -> Dict[str, Any]:
+    """每日 22:30 流量晚报：汇总当天已发帖子的实时流量并写入 TG 告警队列。"""
+    return traffic_mod.build_daily_traffic(
+        conn, config,
+        now=ctx.get("now"),
+        api_client=ctx.get("api_client"),
+        notify=True,
+    )
+
+
 def default_morning_step(conn: sqlite3.Connection, config: Config, **ctx: Any) -> Dict[str, Any]:
-    """每日 08:00 早报：推送今日排期/已发布 + 主动巡检登录态（失效单独告警）。"""
+    """每日 08:00 早报：推送今日排期/已发布 + 主动巡检登录态（失效单独告警）。
+
+    未登录时 Chrome 保留打开并进入等待登录状态（由 `_poll_login_wait` 每 tick 轮询）。
+    """
     if not _tg_configured(config):
         return {"status": "skipped", "reason": "telegram_not_configured"}
     now_dt = ctx.get("now_dt")
@@ -527,9 +603,16 @@ def default_morning_step(conn: sqlite3.Connection, config: Config, **ctx: Any) -
         chrome_starter=ctx.get("chrome_starter"),
         chrome_stopper=ctx.get("chrome_stopper"),
         login_checker=ctx.get("login_checker"),
+        now=now_s,
+        source="morning",
     )
     login_ok = probe.get("login_ok")
     detail = str(probe.get("detail") or "")[:200]
+    chrome_kept = bool(probe.get("chrome_kept"))
+    keep_hint = (
+        "Chrome 已保留打开，请到任务栏点开自动化 Chrome 窗口，在 okx.com 登录；"
+        "登录成功后会自动检测并补发通知。"
+    )
     if login_ok is True:
         login_line = "登录态：✅ 正常"
     elif probe.get("chrome_ok") is False:
@@ -537,7 +620,7 @@ def default_morning_step(conn: sqlite3.Connection, config: Config, **ctx: Any) -
     else:
         login_line = (
             f"登录态：❌ 失效/未登录（{detail}）\n"
-            "请到 Agent Chrome 重新登录 OKX，否则发帖/自动发布会被拦截。"
+            + (keep_hint if chrome_kept else "请到 Agent Chrome 重新登录 OKX，否则发帖/自动发布会被拦截。")
         )
     body = report + "\n\n" + login_line
     alert_id = dbmod.enqueue_alert(
@@ -547,12 +630,15 @@ def default_morning_step(conn: sqlite3.Connection, config: Config, **ctx: Any) -
     login_alert_id = None
     if login_ok is not True:
         chrome_issue = probe.get("chrome_ok") is False
+        login_alert_body = detail or "登录态检查未通过"
+        if chrome_kept:
+            login_alert_body = f"{login_alert_body}\n{keep_hint}"
         login_alert_id = dbmod.enqueue_alert(
             conn, f"login_probe_failed:{today}",
             level="warn" if chrome_issue else "error",
             title=("登录态巡检未完成：Agent Chrome 不可用" if chrome_issue
                    else "OKX 登录态失效：请重新登录 Agent Chrome"),
-            body=detail or "登录态检查未通过",
+            body=login_alert_body,
             channel="telegram", now=now_s,
         )
     return {
@@ -562,6 +648,142 @@ def default_morning_step(conn: sqlite3.Connection, config: Config, **ctx: Any) -
         "login_ok": login_ok,
         "login_alert_id": login_alert_id,
         "probe_status": probe.get("status"),
+        "chrome_kept": chrome_kept,
+        "login_wait": probe.get("login_wait"),
+    }
+
+
+def _poll_login_wait(
+    conn: sqlite3.Connection,
+    config: Config,
+    now_dt: datetime,
+    *,
+    chrome_checker: Optional[Callable[..., Any]] = None,
+    chrome_stopper: Optional[Callable[..., Any]] = None,
+    login_checker: Optional[Callable[..., Any]] = None,
+    whoami_runner: Optional[Callable[..., Any]] = None,
+) -> Optional[Dict[str, Any]]:
+    """「等待登录」状态的跨 tick 轮询（详见 health.LOGIN_WAIT_KEY 说明）。
+
+    - 没有等待状态 → 返回 None；
+    - 等待中：Chrome 在 且 未超时 且 仍未登录 → 保持窗口打开，不重复告警（status=waiting）；
+    - 登录成功 → 清状态、关闭我们启动的 Chrome、发恢复通知（status=recovered）；
+    - 超时 / Chrome 被关 → 清状态、关闭我们启动的 Chrome、发告警（status=timeout / chrome_closed）。
+    只在发现状态变化（recovered / timeout / chrome_closed）时写 system_health。
+    """
+    state = health_mod.get_login_wait(conn)
+    if not state:
+        return None
+    now_s = _iso(now_dt, config)
+    since = str(state.get("since") or "")
+    source = str(state.get("source") or "")
+    started_by_us = bool(state.get("started_by_us"))
+    deadline_raw = str(state.get("deadline") or "")
+    deadline = parse_datetime(deadline_raw)
+
+    def _stop_own_chrome() -> None:
+        if not started_by_us:
+            return
+        try:
+            capture_mod.stop_chrome(config, chrome_stopper=chrome_stopper)
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _finish(status: str, *, level: str, title: str, body: str, dedupe: str,
+                health_status: str) -> Dict[str, Any]:
+        # 先清等待状态再关 Chrome：等待状态会挡住 stop_chrome
+        health_mod.clear_login_wait(conn)
+        _stop_own_chrome()
+        alert_id = None
+        try:
+            alert_id = dbmod.enqueue_alert(
+                conn, f"{dedupe}:{since}", level=level, title=title, body=body,
+                channel="telegram", now=now_s,
+            )
+        except Exception:  # noqa: BLE001
+            alert_id = None
+        try:
+            dbmod.record_health(
+                conn, "orbit_login_wait", health_status, body[:300],
+                raw={"status": status, "since": since, "source": source,
+                     "deadline": deadline_raw},
+                checked_at=now_s,
+            )
+        except Exception:  # noqa: BLE001
+            pass
+        return {
+            "status": status,
+            "since": since,
+            "deadline": deadline_raw,
+            "source": source,
+            "detail": body,
+            "alert_id": alert_id,
+        }
+
+    # 1) Chrome 还在吗？（用户可能自己把窗口关了）
+    checker = chrome_checker or capture_mod.default_chrome_checker
+    chrome_running = False
+    try:
+        chrome_running = bool(capture_mod._call_hook(checker, config))
+    except Exception:  # noqa: BLE001
+        chrome_running = False
+    if not chrome_running:
+        return _finish(
+            "chrome_closed",
+            level="warn",
+            title="等待登录中断：Agent Chrome 已关闭",
+            body=(
+                "等待登录期间自动化 Chrome 已退出/被关闭，已停止等待登录。"
+                "如需登录，请在 TG 中点「启动 Chrome 并恢复登录」。"
+            ),
+            dedupe="login_wait_chrome_closed",
+            health_status="warn",
+        )
+
+    # 2) 超时了吗？（没登录一直挂着不能无限等）
+    if deadline is None or now_dt >= deadline:
+        timeout_min = health_mod.login_wait_timeout_min(conn)
+        return _finish(
+            "timeout",
+            level="warn",
+            title="等待登录超时：已关闭 Agent Chrome",
+            body=(
+                f"等待登录已超过 {timeout_min} 分钟仍未检测到登录成功（自 {since} 起等待），"
+                "已关闭自动化 Chrome。需要登录请在 TG 中点「启动 Chrome 并恢复登录」。"
+            ),
+            dedupe="login_wait_timeout",
+            health_status="warn",
+        )
+
+    # 3) 登录成功了吗？
+    try:
+        if login_checker is not None:
+            res = capture_mod._call_hook(login_checker, config)
+        else:
+            res = health_mod.check_login(config, runner=whoami_runner)
+    except Exception as e:  # noqa: BLE001
+        res = {"status": "error", "detail": f"登录态检查异常：{type(e).__name__}: {e}", "raw": {}}
+    verdict = health_mod.login_probe_verdict(res)
+    if verdict["login_ok"]:
+        return _finish(
+            "recovered",
+            level="info",
+            title="OKX 登录已恢复",
+            body=(
+                f"已检测到登录成功：{verdict['detail']}。"
+                "自动化 Chrome 已关闭，后续任务照常调度。"
+            ),
+            dedupe="login_wait_recovered",
+            health_status="ok",
+        )
+    # 4) 仍在等待：保持窗口打开，不重复告警
+    return {
+        "status": "waiting",
+        "since": since,
+        "deadline": deadline_raw,
+        "source": source,
+        "detail": verdict["detail"],
+        "alert_id": None,
     }
 
 
@@ -606,6 +828,7 @@ _DEFAULT_STEPS: Dict[str, Callable[..., Any]] = {
     "publish": default_publish_step,
     "replies": default_replies_step,
     "digest": default_digest_step,
+    "traffic": default_traffic_step,
     "tg": default_tg_step,
 }
 
@@ -899,6 +1122,7 @@ def tick(
     capture_fn: Optional[Callable[..., Any]] = None,
     replies_fn: Optional[Callable[..., Any]] = None,
     digest_fn: Optional[Callable[..., Any]] = None,
+    traffic_fn: Optional[Callable[..., Any]] = None,
     tg_fn: Optional[Callable[..., Any]] = None,
     **step_aliases: Any,
 ) -> Dict[str, Any]:
@@ -956,6 +1180,7 @@ def tick(
             "comments_sync": comments_sync_fn,
             "plan": plan_fn, "morning": morning_fn, "prepare": prepare_fn,
             "publish": publish_fn, "replies": replies_fn, "digest": digest_fn,
+            "traffic": traffic_fn,
             "tg": tg_fn,
         },
         step_aliases,
@@ -1079,6 +1304,25 @@ def tick(
             pass
 
     try:
+        # --- 等待登录轮询（未登录时保留 Chrome；每个 tick 检查一次） ----------
+        if not dry_run:
+            try:
+                poll = _poll_login_wait(
+                    conn, config, now_dt,
+                    chrome_checker=chrome_checker,
+                    chrome_stopper=chrome_stopper,
+                    login_checker=login_checker,
+                    whoami_runner=whoami_runner,
+                )
+            except Exception as e:  # noqa: BLE001
+                logger.warning("等待登录轮询异常：%s", e)
+                poll = None
+            if poll is not None:
+                results["login_wait"] = poll
+                logger.info(
+                    "等待登录轮询：status=%s since=%s", poll.get("status"), poll.get("since"),
+                )
+
         # --- 定时区间任务 --------------------------------------------------
         for task in ("health", "collect", "metrics"):
             if task == "collect":
@@ -1323,6 +1567,14 @@ def tick(
             _decide_and_run("digest")
         else:
             skipped["digest"] = digest_reason
+
+        # --- traffic（每天 22:30 后一次：今日流量晚报，发 TG） ----------------
+        traffic_is_due, traffic_reason = _traffic_due(conn, config, now_dt)
+        if traffic_is_due:
+            due.append("traffic")
+            _decide_and_run("traffic")
+        else:
+            skipped["traffic"] = traffic_reason
 
         # --- tg（每次 tick；仅 TG 已配置时） ---------------------------------
         if _tg_configured(config):

@@ -18,7 +18,7 @@
 - 资产与标签：黄金/原油/美股/宏观帖用对应资产别名与 topic_source，不硬凑 $BTC/$ETH。
 - public_data_angle 只写公开数据/新闻/指标的切入点（可核验），**禁止编造个人看盘时间、持仓、盈亏等一手细节**；没有写空字符串。它和 user_notes_block（用户本人真实看盘原话）不是一回事，不要混写。
 - 预测卡：只有 prediction_cards_block 里列出的预测卡才是可用候选；仅当某条选题与某张卡高度匹配时才填 prediction_event_id，否则留空字符串（禁止硬凑）。
-- 长文试验（post_kind=long）默认不用，仅用于高信息量复盘/专题/清单；其余一律 post_kind=short。
+- 长文试验（post_kind=long）默认不用，只在周六安排，仅用于高信息量复盘/专题/清单（周六排期、周末由用户在 TG 审核，通过才发）；其余一律 post_kind=short。
 
 【读者评论种子（最多酌情吸纳 0–1 条作选题；不要泄露账号/@/联系方式，不要编造没发生过的评论）】
 {{comment_seeds_block}}

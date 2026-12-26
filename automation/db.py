@@ -253,6 +253,11 @@ CREATE INDEX IF NOT EXISTS idx_user_notes_created_at ON user_notes(created_at);
 _EXTRA_COLUMNS = [
     ("posts", "post_kind", "TEXT NOT NULL DEFAULT 'short'"),
     ("posts", "user_note_ids_json", "TEXT"),
+    # 长文 TG 审核：article_title 为长文标题；approval_status 为空=无需审核 /
+    # 'pending'=待人工审核（prepare 完停在 ready 但不自动发布）/
+    # 'approved'=已通过 / 'rejected'=已拒绝
+    ("posts", "article_title", "TEXT"),
+    ("posts", "approval_status", "TEXT NOT NULL DEFAULT ''"),
     ("materials", "topic_tags_json", "TEXT"),
     ("materials", "meta_json", "TEXT"),
 ]

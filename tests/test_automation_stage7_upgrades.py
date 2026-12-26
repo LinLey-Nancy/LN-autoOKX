@@ -1959,16 +1959,30 @@ class TestPipelineLongPostAndRules(unittest.TestCase):
 
             pk_items = [{"post_kind": "long"}, {"post_kind": "long"}]
             w2 = []
-            pipeline_mod._repair_plan_post_kinds(pk_items, w2, conn=conn, post_date="2026-12-25")
-            # 近 7 天已有 1 篇 long → 本周额度用完，全部降级 short
+            # 2026-12-26 是周六；近 7 天已有 1 篇 long → 本周额度用完，全部降级 short
+            pipeline_mod._repair_plan_post_kinds(pk_items, w2, conn=conn, post_date="2026-12-26")
             self.assertEqual([it["post_kind"] for it in pk_items], ["short", "short"])
             self.assertTrue(any("额度已用完" in w for w in w2))
 
             pk_items2 = [{"post_kind": "long"}, {"post_kind": "long"}]
             w3 = []
-            pipeline_mod._repair_plan_post_kinds(pk_items2, w3, conn=None, post_date="2026-12-25")
+            pipeline_mod._repair_plan_post_kinds(pk_items2, w3, conn=None, post_date="2026-12-26")
             self.assertEqual([it["post_kind"] for it in pk_items2], ["long", "short"])
             self.assertTrue(any("额度已用完" in w or "每天最多" in w for w in w3))
+
+            # 非周六（2026-12-25 周五）不允许排长文：全部降级 short
+            pk_items3 = [{"post_kind": "long"}, {"post_kind": "short"}]
+            w4 = []
+            pipeline_mod._repair_plan_post_kinds(pk_items3, w4, conn=None, post_date="2026-12-25")
+            self.assertEqual([it["post_kind"] for it in pk_items3], ["short", "short"])
+            self.assertTrue(any("周六" in w for w in w4))
+            self.assertTrue(pipeline_mod.is_long_post_day("2026-12-26"))
+            self.assertFalse(pipeline_mod.is_long_post_day("2026-12-25"))
+            self.assertFalse(pipeline_mod.is_long_post_day("bad-date"))
+            # 非周六的 plan hint 明确禁止 long
+            hint_non = pipeline_mod._post_kind_plan_hint(conn, "2026-12-25")
+            self.assertIn("不是周六", hint_non)
+            self.assertIn("必须填 post_kind=\"short\"", hint_non)
 
     def test_digest_by_post_kind_and_topic_source_stats(self):
         with temp_env() as (_root, cfg, conn):

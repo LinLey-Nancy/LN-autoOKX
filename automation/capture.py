@@ -46,7 +46,7 @@ from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Seque
 
 from . import db as dbmod
 from . import media as media_mod
-from .config import Config, now_iso
+from .config import Config, now_iso, parse_datetime
 from .rules import extract_hook, strip_tail_tags_and_disclaimer
 
 STEP_CAPTURE = "capture"
@@ -1403,14 +1403,56 @@ def _capture_local_charts(
     return None
 
 
+# 与 health.LOGIN_WAIT_KEY 保持一致（capture 不反向依赖 health，避免循环导入）
+_LOGIN_WAIT_KEY = "login_wait_state"
+
+
+def login_wait_active(config: Optional[Config]) -> bool:
+    """当前是否处于「等待用户登录」状态（未过截止时间）。
+
+    为 True 时 stop_chrome 会跳过关闭，避免把用户正在登录的 Agent Chrome 关掉。
+    读取失败 / 状态过期 / 没有状态 → False（照常关闭）。
+    """
+    try:
+        db_path = getattr(config, "db_path", None)
+        if db_path is None or not Path(db_path).exists():
+            return False
+        conn = dbmod.connect(db_path)
+        try:
+            raw = dbmod.get_setting(conn, _LOGIN_WAIT_KEY, "") or ""
+        finally:
+            conn.close()
+        if not raw.strip():
+            return False
+        data = json.loads(raw)
+        if not isinstance(data, dict) or not data.get("since"):
+            return False
+        deadline = parse_datetime(data.get("deadline"))
+        if deadline is None:
+            return True  # 无截止时间：保守视为仍在等待
+        now_iso_s = now_iso(getattr(config, "tz", None))
+        now_dt = parse_datetime(now_iso_s)
+        if now_dt is None:
+            return True
+        return now_dt < deadline
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def stop_chrome(
     config: Optional[Config],
     *,
     chrome_stopper: Optional[Callable[..., Any]] = None,
+    force: bool = False,
 ) -> bool:
-    """best-effort 关闭 Agent Chrome（受 capture_auto_stop_chrome 开关控制，可重复调用）。"""
+    """best-effort 关闭 Agent Chrome（受 capture_auto_stop_chrome 开关控制，可重复调用）。
+
+    等待用户登录期间（settings.login_wait_state 未过期）跳过关闭，除非 force=True。
+    """
     try:
         if not _is_truthy(getattr(config, "capture_auto_stop_chrome", "1")):
+            return False
+        if not force and login_wait_active(config):
             return False
         if chrome_stopper is not None:
             _call_hook(chrome_stopper, config)

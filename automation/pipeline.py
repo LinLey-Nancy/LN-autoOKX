@@ -211,7 +211,7 @@ def _update_post(
         "first_hand_note", "summary", "outline_json", "draft_text",
         "review_notes_json", "gate_report_json", "final_text", "publish_id",
         "content_id", "review_state", "last_error", "source_origin",
-        "post_kind", "user_note_ids_json",
+        "post_kind", "user_note_ids_json", "article_title", "approval_status",
     }
     updates = {k: v for k, v in fields.items() if k in allowed}
     if not updates:
@@ -625,6 +625,25 @@ def length_hint_for_kind(kind: Any) -> str:
     return length_hint_for_post({"post_kind": normalize_post_kind(kind)})
 
 
+def derive_article_title(post: Any) -> str:
+    """给长文帖生成一个候选标题（≤40 字）：已填 article_title 优先，否则从摘要派生。"""
+    raw = str(_row_val(post, "article_title") or "").strip()
+    title = raw
+    if not title:
+        summary = str(_row_val(post, "summary") or "").strip()
+        head = re.split(r"[：:，,。\n]", summary, maxsplit=1)[0].strip() if summary else ""
+        if 4 <= _js_len(head) <= 40:
+            title = head
+        elif summary:
+            title = summary
+        else:
+            title = str(_row_val(post, "format_type") or "").strip() or "LinLey 长文复盘"
+        title = title.strip().lstrip("#").strip()
+    if _js_len(title) > 40:
+        title = title[:39].rstrip("，。、：:；; ") + "…"
+    return title
+
+
 def _select_notes_for_post_safe(
     conn: sqlite3.Connection,
     config: Config,
@@ -729,7 +748,20 @@ TOPIC_USAGE_STATUSES_WITH_PLAN = (
 )
 
 
+def is_long_post_day(post_date: Any) -> bool:
+    """长文试验只在周六排期（周六/周日由用户在 TG 审核，通过才发）。"""
+    try:
+        return datetime.strptime(str(post_date), "%Y-%m-%d").weekday() == 5
+    except (TypeError, ValueError):
+        return False
+
+
 def _post_kind_plan_hint(conn: sqlite3.Connection, post_date: Any) -> str:
+    if not is_long_post_day(post_date):
+        return (
+            "长文试验（post_kind=long）只安排在周六（周六排期、周末 TG 人工审核，通过才发）；"
+            "今天不是周六，所有条目必须填 post_kind=\"short\"（≤500 字）。"
+        )
     used = _count_recent_long_posts(conn, post_date)
     remaining = max(0, LONG_POST_WEEKLY_LIMIT - used)
     if remaining <= 0:
@@ -738,9 +770,9 @@ def _post_kind_plan_hint(conn: sqlite3.Connection, post_date: Any) -> str:
             "今天所有条目必须填 post_kind=\"short\"（≤500 字）。"
         )
     return (
-        f"长文试验（post_kind=long）每周最多 {LONG_POST_WEEKLY_LIMIT} 篇；近 7 天已排 {used} 篇，"
-        f"今天最多可排 {min(remaining, MAX_LONG_POSTS_PER_DAY)} 篇 long（仅限高信息量复盘/专题/清单，≤1200 字），"
-        "其余条目一律填 post_kind=\"short\"（≤500 字）；不确定就填 short。"
+        f"长文试验（post_kind=long）只在周六排、每周最多 {LONG_POST_WEEKLY_LIMIT} 篇；近 7 天已排 {used} 篇，"
+        f"今天（周六）最多可排 {min(remaining, MAX_LONG_POSTS_PER_DAY)} 篇 long（仅限高信息量复盘/专题/清单，≤1200 字；"
+        "周六/周日由用户在 TG 审核，通过才发），其余条目一律填 post_kind=\"short\"（≤500 字）；不确定就填 short。"
     )
 
 
@@ -1279,13 +1311,17 @@ def _repair_plan_post_kinds(
     conn: Optional[sqlite3.Connection] = None,
     post_date: Any = None,
 ) -> None:
-    """长文试验默认关闭：每周 ≤1 篇、每天 ≤1 篇；超额自动降级 short。"""
+    """长文试验默认关闭：只在周六排、每周 ≤1 篇、每天 ≤1 篇；不符合的自动降级 short。"""
     used_before = _count_recent_long_posts(conn, post_date) if conn is not None else 0
     quota = max(0, LONG_POST_WEEKLY_LIMIT - used_before)
     kept_today = 0
     for it in items:
         kind = normalize_post_kind(it.get("post_kind"))
         if kind != "long":
+            it["post_kind"] = "short"
+            continue
+        if not is_long_post_day(post_date):
+            warnings.append("长文试验（post_kind=long）只安排在周六，非周六已降级为 short")
             it["post_kind"] = "short"
             continue
         if quota <= 0:
@@ -3219,6 +3255,27 @@ def run_prepare(
     }
     summary = "prepare 全流程通过，已停在 ready（未发帖）"
 
+    # 长文试验（post_kind=long）：gate 通过后不自动发，标为「待人工审核」，
+    # 由 TG 推送全文 + 通过/不发/改短帖按钮（publish 循环会跳过 pending 的长文）。
+    is_long = False
+    try:
+        post_row_for_kind = _get_post(conn, post_id)
+        is_long = post_kind_of(post_row_for_kind) == "long"
+    except PipelineError:
+        is_long = False
+    if is_long:
+        title = derive_article_title(post_row_for_kind)
+        try:
+            _update_post(
+                conn, int(post_id), config,
+                approval_status="pending",
+                article_title=title,
+            )
+            payload["approval_status"] = "pending"
+            payload["article_title"] = title
+        except Exception as e:  # noqa: BLE001
+            payload["approval_status_error"] = f"{type(e).__name__}: {e}"
+
     # 可选自动截图：gate 通过且 has_images=1、image_paths_json 为空、功能开启时尝试。
     # 至少截到 2 张合格图片才算成功；不足 2 张不回滚 ready 文本，
     # 只在 warnings / 返回值 / step_runs 标注（后续到点发布前调度器会再次尝试）。
@@ -3290,6 +3347,15 @@ def run_prepare(
                 payload["warnings"] = gate_warnings + draft_warnings + review_warnings + [warn] + cap_warnings
                 summary = "prepare 全流程通过，已停在 ready（未发帖；自动截图失败已记 warning）"
 
+    if is_long and payload.get("approval_status") == "pending":
+        cap_note = ""
+        if payload.get("capture_ok"):
+            cap_note = f"，自动截图 {len(payload.get('image_paths') or [])} 张"
+        summary = (
+            f"prepare 全流程通过：长文待 TG 审核（标题：{payload.get('article_title')}"
+            f"{cap_note}；未发帖）"
+        )
+
     return _finish("ok", None, payload, summary)
 
 
@@ -3302,6 +3368,8 @@ __all__ = [
     "run_gate",
     "detect_colon_labels",
     "format_colon_label_error",
+    "derive_article_title",
+    "is_long_post_day",
     "run_prepare",
     "STEP_PLAN",
     "STEP_OUTLINE",

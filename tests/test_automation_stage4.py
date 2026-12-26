@@ -980,6 +980,59 @@ class TestPipelineFlow(unittest.TestCase):
         ):
             self.assertIn(name, steps)
 
+    def test_prepare_long_post_marks_pending_approval(self):
+        # 长文试验：prepare 通过后不自动发，标 approval_status=pending 并生成 article_title
+        pid = insert_post(
+            self.conn,
+            post_date="2026-12-25",
+            status="planned",
+            source_origin="auto",
+            target_at="2026-12-25T19:53:00+08:00",
+            format_type="长文复盘 / 年末清单",
+            ending_type="陈述",
+            has_images=0,
+            post_kind="long",
+            summary="年末最后一周清单：把关键位放进同一张表",
+        )
+        para = (
+            "上周的节奏其实很像，早盘冲高之后回落，尾盘再拉回来，追进去的人很容易两边挨打。"
+            "我更愿意把仓位留到确认信号出现之后，宁可错过一段，也不在半路接刀。"
+        )
+        long_text = (
+            "BTC 回到 47,000，我没追这根反弹。4h 线卡在 46,150 附近，量能没跟上，我还是空仓等回踩。\n\n"
+            + "\n\n".join([para] * 8)
+            + "\n\n如果后面真跌破 46,000，我会继续空仓观察；如果能站稳 47,500，再考虑把节奏放快一点。\n\n"
+            "⚠️ 个人观点，不构成投资建议，盈亏自负。"
+        )
+        self.assertGreater(len(long_text.encode("utf-16-le")) // 2, 500)
+        self.assertLessEqual(len(long_text.encode("utf-16-le")) // 2, 1200)
+        llm = FakeLLM(
+            pick_responses=[
+                {
+                    "chosen": self._outline_json_text(), "chosen_index": 0,
+                    "score": 9.0, "reason": "自然", "candidates": ["a", "b", "c"],
+                },
+                {
+                    "chosen": long_text, "chosen_index": 0,
+                    "score": 9.1, "reason": "自然", "candidates": [long_text, "另一篇"],
+                },
+            ],
+            json_responses=[{"pass": True, "issues": [], "scores": {"naturalness": 9}, "summary": "通过"}],
+        )
+        res = pipeline_mod.run_prepare(
+            self.conn, self.cfg, llm, pid,
+            market_fetcher=lambda cfg: sample_snapshot(),
+            api_client=FakeApi(alive=True),
+        )
+        self.assertEqual(res["status"], "ok")
+        self.assertEqual(res.get("approval_status"), "pending")
+        self.assertEqual(res.get("article_title"), "年末最后一周清单")
+        row = self.conn.execute("SELECT * FROM posts WHERE id = ?", (pid,)).fetchone()
+        self.assertEqual(row["status"], "ready")
+        self.assertEqual(row["approval_status"], "pending")
+        self.assertEqual(row["article_title"], "年末最后一周清单")
+        self.assertEqual(row["final_text"], long_text)
+
 
 # ---------------------------------------------------------------------------
 # 7. gate 纯 Python 硬校验

@@ -22,6 +22,7 @@ from automation import digest as digest_mod
 from automation import metrics as metrics_mod
 from automation import pipeline as pipeline_mod
 from automation import prompts_loader
+from automation import publisher as publisher_mod
 from automation import replies as replies_mod
 from automation import scheduler as scheduler_mod
 from automation import tg_bot as tg_bot_mod
@@ -1848,6 +1849,38 @@ class TestHealthReadabilityAndChromeStart(unittest.TestCase):
             self.assertNotIn("uid=", reply)
             self.assertNotIn("authorId", reply)
 
+    def test_chrome_start_callback_refreshes_login_wait_deadline(self):
+        # 处于等待登录状态时点「启动 Chrome」：刷新等待截止时间，窗口保持打开
+        from automation import health as health_mod
+        with temp_env() as (root, cfg, conn):
+            health_mod.set_login_wait(
+                conn, now_s="2026-12-25T08:00:00+08:00", timeout_min=120,
+                source="morning", started_by_us=True, detail="未登录 OKX",
+            )
+            old = health_mod.get_login_wait(conn)
+            state = {"up": True}
+
+            def fake_health(c, cfg_):
+                return {
+                    "status": "ok",
+                    "checks": [
+                        {"name": "chrome_cdp", "status": "ok", "detail": "CDP 可用：Chrome/159"},
+                        {"name": "orbit_login", "status": "error", "detail": "未登录 OKX",
+                         "raw": {"logged_in": False}},
+                    ],
+                }
+
+            reply = tg_bot_mod._handle_callback_query(
+                conn, cfg, "chrome:start",
+                health_runner=fake_health,
+                chrome_checker=lambda c: state["up"],
+            )
+            self.assertIn("Chrome 已启动并保持打开", reply)
+            new = health_mod.get_login_wait(conn)
+            self.assertIsNotNone(new)
+            self.assertNotEqual(new["deadline"], old["deadline"])
+            self.assertGreater(new["deadline"], old["deadline"])
+
     def test_health_reply_omits_uid_and_token_ids(self):
         with temp_env() as (root, cfg, conn):
             health_runner = lambda c, cfg_: {
@@ -1875,6 +1908,200 @@ class TestHealthReadabilityAndChromeStart(unittest.TestCase):
             self.assertNotIn("canPost", health)
             self.assertNotIn("topic_alive", health)
             self.assertIsNone(getattr(health, "reply_markup", None))
+
+
+# ---------------------------------------------------------------------------
+# 长文 TG 审核流程（prepare -> 待审核 -> 通过并发布 / 不发 / 改短帖自动发）
+# ---------------------------------------------------------------------------
+
+LONG_DISCLAIMER = "⚠️ 个人观点，不构成投资建议，盈亏自负。"
+
+
+def _make_long_pending_post(conn, **over):
+    fields = dict(
+        post_date="2026-12-25", status="ready",
+        target_at="2026-12-25T19:53:00+08:00",
+        post_kind="long", approval_status="pending",
+        article_title="年末最后一周清单",
+        summary="年末清单：把关键位放进同一张表",
+        final_text="长文第一段，讲的是年末资金面与关键位的关系。" * 30 + "\n\n" + LONG_DISCLAIMER,
+        ending_type="陈述", has_images=0, source_origin="auto",
+    )
+    fields.update(over)
+    return insert_post(conn, **fields)
+
+
+class _FakeArticleApi:
+    def content_detail(self, content_id):
+        return {
+            "reviewState": 2, "viewCount": 1, "likeCount": 0, "commentNum": 0,
+            "quoteCount": 0, "contentList": [{"contentId": str(content_id)}],
+        }
+
+
+def _article_runner(content_id="96500000000001"):
+    def runner(cmd, cwd=None, env=None, timeout=None):
+        if "--dry-run" in cmd:
+            return SimpleNamespace(returncode=0, stdout="(dry-run：未发送)\n", stderr="")
+        out = f'== 响应 ==\n{{"ok": true, "data": {{"contentId": "{content_id}"}}}}\ncontentId={content_id}\n'
+        return SimpleNamespace(returncode=0, stdout=out, stderr="")
+    return runner
+
+
+class _ShortenLLM:
+    def __init__(self, text):
+        self.text = text
+        self.calls = []
+
+    def generate_text(self, prompt, system="", effort=None, **kw):
+        self.calls.append(prompt)
+        return SimpleNamespace(text=self.text)
+
+
+class _FakeTgClient:
+    def __init__(self):
+        self.sent = []
+
+    def send_message(self, text, reply_markup=None, parse_mode=None, **kw):
+        self.sent.append({"text": text, "reply_markup": reply_markup, "parse_mode": parse_mode})
+        return {"message_id": 77}
+
+
+class TestLongPostReviewFlow(unittest.TestCase):
+    def _callbacks(self, markup):
+        out = []
+        for row in (markup or {}).get("inline_keyboard", []):
+            for btn in row:
+                out.append(btn.get("callback_data"))
+        return out
+
+    def test_review_message_contains_title_body_and_buttons(self):
+        with temp_env() as (root, cfg, conn):
+            pid = _make_long_pending_post(conn)
+            msg = tg_bot_mod.build_long_review_message(conn, cfg, pid)
+            self.assertIsInstance(msg, tg_bot_mod.BotReply)
+            text = str(msg)
+            self.assertIn("长文待审核", text)
+            self.assertIn("年末最后一周清单", text)
+            self.assertIn("长文第一段", text)
+            self.assertIn("通过并发布", text)
+            cbs = self._callbacks(msg.reply_markup)
+            self.assertIn(f"post:approve:{pid}", cbs)
+            self.assertIn(f"post:reject:{pid}", cbs)
+            self.assertIn(f"post:shorten:{pid}", cbs)
+
+            # 推送：注入假 client，HTML + 按钮都带上
+            client = _FakeTgClient()
+            res = tg_bot_mod.send_long_review_notification(conn, cfg, pid, client=client)
+            self.assertEqual(res["status"], "ok")
+            self.assertEqual(res["message_id"], 77)
+            self.assertEqual(len(client.sent), 1)
+            self.assertEqual(client.sent[0]["parse_mode"], "HTML")
+            self.assertIn(f"post:approve:{pid}", str(client.sent[0]["reply_markup"]))
+
+            # 未配置 TG：安全跳过
+            res2 = tg_bot_mod.send_long_review_notification(conn, cfg, pid)
+            self.assertEqual(res2["status"], "skipped")
+            self.assertEqual(res2["reason"], "telegram_not_configured")
+
+    def test_review_buttons_in_post_detail_and_today_outcome(self):
+        with temp_env() as (root, cfg, conn):
+            pid = _make_long_pending_post(conn)
+            detail = tg_bot_mod._build_post_detail(conn, cfg, pid)
+            self.assertIn("待审核（长文）", str(detail))
+            cbs = self._callbacks(detail.reply_markup)
+            self.assertIn(f"post:approve:{pid}", cbs)
+            self.assertIn("today:show", cbs)
+
+            row = conn.execute("SELECT * FROM posts WHERE id = ?", (pid,)).fetchone()
+            now_dt = datetime.fromisoformat("2026-12-25T21:30:00+08:00")
+            outcome = tg_bot_mod._today_outcome(dict(row), now_dt, "Asia/Shanghai")
+            # 过了计划时间也仍是「待审核长文」，不能被误判成「未发出」
+            self.assertEqual(outcome["kind"], "pending")
+            self.assertEqual(outcome["label"], "待审核长文")
+
+    def test_reject_callback_skips_post(self):
+        with temp_env() as (root, cfg, conn):
+            pid = _make_long_pending_post(conn)
+            reply = tg_bot_mod._handle_callback_query(conn, cfg, f"post:reject:{pid}")
+            self.assertTrue(str(reply).startswith("🚫"))
+            row = conn.execute("SELECT status, approval_status, last_error FROM posts WHERE id = ?", (pid,)).fetchone()
+            self.assertEqual(row["status"], "skipped")
+            self.assertEqual(row["approval_status"], "rejected")
+            self.assertIn("拒绝", row["last_error"])
+            # 重复点：提示不在待审核状态
+            reply2 = tg_bot_mod._handle_callback_query(conn, cfg, f"post:reject:{pid}")
+            self.assertIn("不在待审核状态", str(reply2))
+
+    def test_approve_callback_publishes_article(self):
+        with temp_env() as (root, cfg, conn):
+            pid = _make_long_pending_post(conn)
+            with patch.object(publisher_mod, "orbit_api", _FakeArticleApi()):
+                reply = tg_bot_mod._handle_callback_query(
+                    conn, cfg, f"post:approve:{pid}", runner=_article_runner("96500000000001"),
+                )
+            self.assertTrue(str(reply).startswith("✅"))
+            self.assertIn("96500000000001", str(reply))
+            row = conn.execute("SELECT status, approval_status, content_id, actual_at FROM posts WHERE id = ?", (pid,)).fetchone()
+            self.assertEqual(row["status"], "published")
+            self.assertEqual(row["approval_status"], "approved")
+            self.assertEqual(row["content_id"], "96500000000001")
+            self.assertIsNotNone(row["actual_at"])
+            # 再点一次：幂等提示已发布
+            reply2 = tg_bot_mod._handle_callback_query(
+                conn, cfg, f"post:approve:{pid}", runner=_article_runner("96500000000001"),
+            )
+            self.assertIn("已发布过", str(reply2))
+
+    def test_shorten_callback_compresses_to_short_ready(self):
+        with temp_env() as (root, cfg, conn):
+            pid = _make_long_pending_post(conn)
+            short_text = "压成短帖后的正文，保留核心观点与关键位。\n\n" + LONG_DISCLAIMER
+            llm = _ShortenLLM(short_text)
+            reply = tg_bot_mod._handle_callback_query(
+                conn, cfg, f"post:shorten:{pid}", llm=llm,
+            )
+            self.assertTrue(str(reply).startswith("✅"))
+            self.assertIn("短帖", str(reply))
+            self.assertTrue(llm.calls)
+            self.assertIn("长文第一段", llm.calls[0])
+            row = conn.execute("SELECT post_kind, status, approval_status, final_text FROM posts WHERE id = ?", (pid,)).fetchone()
+            self.assertEqual(row["post_kind"], "short")
+            self.assertEqual(row["status"], "ready")
+            self.assertEqual(row["approval_status"], "approved")
+            self.assertEqual(row["final_text"], short_text)
+
+            # LLM 输出超过 500 字：拒绝改状态，仍待审核
+            pid2 = _make_long_pending_post(conn)
+            over = "超长" * 260 + "\n\n" + LONG_DISCLAIMER
+            reply2 = tg_bot_mod._handle_callback_query(
+                conn, cfg, f"post:shorten:{pid2}", llm=_ShortenLLM(over),
+            )
+            self.assertTrue(str(reply2).startswith("❌"))
+            row2 = conn.execute("SELECT post_kind, status, approval_status FROM posts WHERE id = ?", (pid2,)).fetchone()
+            self.assertEqual(row2["post_kind"], "long")
+            self.assertEqual(row2["status"], "ready")
+            self.assertEqual(row2["approval_status"], "pending")
+
+            # 没有 LLM：提示无法压缩，不崩
+            reply3 = tg_bot_mod._handle_callback_query(
+                conn, cfg, f"post:shorten:{pid2}", llm=None,
+            )
+            self.assertIn("没有可用的 LLM", str(reply3))
+
+    def test_today_lists_cross_day_pending_long_post(self):
+        # 周六排的长文，周日发 /today 仍能看到待审核长文入口
+        with temp_env() as (root, cfg, conn):
+            pid = _make_long_pending_post(conn, post_date="2026-12-26")
+            reply = tg_bot_mod._build_today_reply(
+                conn, cfg, now_dt=datetime.fromisoformat("2026-12-27T10:00:00+08:00"),
+            )
+            text = str(reply)
+            self.assertIn("待审核长文（跨天", text)
+            self.assertIn(f"#{pid}", text)
+            self.assertIn("年末最后一周清单", text)
+            cbs = self._callbacks(reply.reply_markup)
+            self.assertIn(f"post:view:{pid}", cbs)
 
 
 if __name__ == "__main__":

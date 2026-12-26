@@ -587,6 +587,13 @@ def _today_outcome(
         return out
     if status == "publishing":
         return {"kind": "pending", "emoji": "🚀", "label": "发布中"}
+    if (
+        status == "ready"
+        and str(post.get("post_kind") or "short").strip().lower() == "long"
+        and str(post.get("approval_status") or "").strip().lower() == "pending"
+    ):
+        # 长文待人工审核：过点也不算失败，等你在 TG 点「通过并发布 / 不发」
+        return {"kind": "pending", "emoji": "📝", "label": "待审核长文"}
     target = parse_datetime(post.get("target_at"), tz_name)
     if target is not None and now_dt - target > timedelta(minutes=_TODAY_OVERDUE_GRACE_MIN):
         reason = _clip(str(post.get("last_error") or ""), 100) or "已过计划时间仍未发出"
@@ -748,9 +755,35 @@ def _build_today_reply(
     lines.append("━━━━━━━━━━━━")
     _append_section(f"❌ <b>失败/未发出（{len(failed)}）</b>", failed, len(pending) + len(published))
 
+    # 跨天待审核长文（例如周六排的长文，周日才来审核）：也列出来并带查看/审核按钮
+    today_ids = {int(p.get("id")) for p, _k in ordered}
+    extra_rows: List[Dict[str, Any]] = []
+    try:
+        for raw_r in conn.execute(
+            "SELECT id, article_title, summary, post_date FROM posts "
+            "WHERE post_kind = 'long' AND approval_status = 'pending' AND status = 'ready' "
+            "ORDER BY id"
+        ).fetchall():
+            rr = dict(raw_r)
+            if int(rr.get("id") or 0) not in today_ids:
+                extra_rows.append(rr)
+    except Exception:  # noqa: BLE001
+        extra_rows = []
+    if extra_rows:
+        lines.append("")
+        lines.append("━━━━━━━━━━━━")
+        lines.append(f"📝 <b>待审核长文（跨天，{len(extra_rows)} 篇）</b>")
+        for rr in extra_rows:
+            title = str(rr.get("article_title") or rr.get("summary") or f"帖子 #{rr.get('id')}").strip()
+            lines.append(
+                f"• #{rr.get('id')} {_esc(_clip(title, 40))}（计划 {_esc(rr.get('post_date') or '-')}）"
+            )
+
     buttons: List[Dict[str, str]] = []
     for i, (p, _kind) in enumerate(ordered, 1):
         buttons.append({"text": f"查看正文 {i}", "callback_data": f"post:view:{int(p.get('id'))}"})
+    for rr in extra_rows:
+        buttons.append({"text": f"审核长文 #{int(rr.get('id'))}", "callback_data": f"post:view:{int(rr.get('id'))}"})
     markup: Optional[Dict[str, Any]] = None
     if buttons:
         rows = [buttons[k:k + 3] for k in range(0, len(buttons), 3)]
@@ -797,6 +830,11 @@ def _build_post_detail(conn: sqlite3.Connection, config: Config, post_id: Any) -
     lines.append(f"配图：{len(imgs)} 张" if imgs else "配图：无")
     if post.get("summary"):
         lines.append(f"摘要：{_esc(post.get('summary'))}")
+    if post.get("article_title"):
+        lines.append(f"长文标题：{_esc(post.get('article_title'))}")
+    pending_review = _is_long_pending(post)
+    if pending_review:
+        lines.append("审核：📝 <b>待审核（长文）</b>，点下方按钮决定")
     if post.get("last_error") and status in ("failed", "reviewed", "ready"):
         lines.append(f"最近错误：{_esc(_clip(post.get('last_error'), 200))}")
     body = str(post.get("final_text") or post.get("draft_text") or "").strip()
@@ -806,8 +844,96 @@ def _build_post_detail(conn: sqlite3.Connection, config: Config, post_id: Any) -
         lines.append(_esc(body))
     else:
         lines.append("<i>（正文尚未生成，通常在目标时间前约 25 分钟自动生成）</i>")
-    markup = {"inline_keyboard": [[{"text": "返回今日", "callback_data": "today:show"}]]}
+    rows: List[List[Dict[str, str]]] = []
+    if pending_review:
+        rows.extend(_long_review_keyboard(pid))
+    rows.append([{"text": "返回今日", "callback_data": "today:show"}])
+    markup = {"inline_keyboard": rows}
     return BotReply("\n".join(lines), markup, parse_mode="HTML")
+
+
+def _is_long_pending(post: Mapping[str, Any]) -> bool:
+    """是否「长文待人工审核」状态（prepare 通过、等 TG 按钮决定，不自动发）。"""
+    try:
+        kind = str(post.get("post_kind") or "short").strip().lower()
+        approval = str(post.get("approval_status") or "").strip().lower()
+        status = str(post.get("status") or "").strip().lower()
+    except Exception:  # noqa: BLE001
+        return False
+    return kind == "long" and approval == "pending" and status == "ready"
+
+
+def _long_review_keyboard(post_id: Any) -> List[List[Dict[str, str]]]:
+    """长文审核按钮：✅ 通过并发布 / ❌ 不发 / ✂️ 改短帖自动发。"""
+    pid = int(post_id)
+    return [
+        [{"text": "✅ 通过并发布", "callback_data": f"post:approve:{pid}"}],
+        [
+            {"text": "❌ 不发", "callback_data": f"post:reject:{pid}"},
+            {"text": "✂️ 改短帖自动发", "callback_data": f"post:shorten:{pid}"},
+        ],
+    ]
+
+
+def build_long_review_message(conn: sqlite3.Connection, config: Config, post_id: Any) -> Any:
+    """长文待审核 TG 消息（HTML + 按钮）：标题、计划时间、全文。"""
+    try:
+        pid = int(post_id)
+    except (TypeError, ValueError):
+        return "帖子 ID 无效。"
+    row = conn.execute("SELECT * FROM posts WHERE id = ?", (pid,)).fetchone()
+    if row is None:
+        return f"未找到帖子 #{pid}。"
+    post = dict(row)
+    tz_name = getattr(config, "tz", None)
+    title = str(post.get("article_title") or "").strip() or f"帖子 #{pid}"
+    body = str(post.get("final_text") or post.get("draft_text") or "").strip()
+    js_len = len(body.encode("utf-16-le")) // 2 if body else 0
+    lines = [
+        f"📝 <b>长文待审核 · 帖子 #{pid}</b>",
+        "━━━━━━━━━━━━",
+        f"标题：<b>{_esc(title)}</b>",
+        f"计划时间：{_esc(_fmt_hhmm(post.get('target_at'), tz_name))} · 篇幅：{js_len} 字（长文 ≤1200）",
+        "━━━━━━━━━━━━",
+        "<b>正文</b>",
+        _esc(body) if body else "<i>（正文为空）</i>",
+        "",
+        _esc("点按钮决定：✅ 通过并发布（立即用 orbit article 发出）；❌ 不发（跳过）；✂️ 改短帖自动发（AI 压到 ≤500 字后按短帖自动发）。不点按钮不会发出。"),
+    ]
+    return BotReply("\n".join(lines), {"inline_keyboard": _long_review_keyboard(pid)}, parse_mode="HTML")
+
+
+def send_long_review_notification(
+    conn: sqlite3.Connection,
+    config: Config,
+    post_id: Any,
+    *,
+    client: Optional[Any] = None,
+) -> Dict[str, Any]:
+    """把待审核长文推送到 TG（HTML + 通过/不发/改短帖按钮）；未配置 TG 时安全跳过。"""
+    if client is None and not (
+        str(getattr(config, "tg_bot_token", "") or "").strip()
+        and str(getattr(config, "tg_chat_id", "") or "").strip()
+    ):
+        return {"status": "skipped", "reason": "telegram_not_configured"}
+    msg = build_long_review_message(conn, config, post_id)
+    if not isinstance(msg, BotReply):
+        return {"status": "error", "error": str(msg)}
+    if client is None:
+        client = TelegramClient.from_config(config)
+    try:
+        try:
+            res = client.send_message(
+                str(msg), reply_markup=getattr(msg, "reply_markup", None), parse_mode="HTML"
+            )
+        except TypeError:
+            res = client.send_message(str(msg), reply_markup=getattr(msg, "reply_markup", None))
+    except Exception as e:  # noqa: BLE001
+        return {"status": "error", "error": f"{type(e).__name__}: {e}"}
+    return {
+        "status": "ok",
+        "message_id": res.get("message_id") if isinstance(res, Mapping) else None,
+    }
 
 
 def build_today_report(
@@ -867,6 +993,21 @@ def _handle_start_chrome(
             _chrome_start_keyboard(),
             parse_mode="HTML",
         )
+
+    # 若正处于「等待登录」状态：用户点了按钮重开 Chrome 准备登录 → 刷新超时截止时间
+    try:
+        wait = health_mod.get_login_wait(conn)
+        if wait:
+            health_mod.set_login_wait(
+                conn,
+                now_s=health_mod.now_iso(getattr(config, "tz", None)),
+                timeout_min=health_mod.login_wait_timeout_min(conn),
+                source=str(wait.get("source") or "tg_button"),
+                started_by_us=True,
+                detail=str(wait.get("detail") or ""),
+            )
+    except Exception:  # noqa: BLE001
+        pass
 
     try:
         runner = health_runner or health_mod.run_health
@@ -1334,7 +1475,143 @@ def _callback_pre_ack_text(conn: sqlite3.Connection, data: str) -> Optional[str]
         return "AI 正在生成回复建议，请稍候…"
     if data_s == "chrome:start":
         return "正在启动 Chrome 并检查登录，请稍候…"
+    if data_s.startswith("post:approve:"):
+        return "正在发布长文，请稍候…"
+    if data_s.startswith("post:shorten:"):
+        return "正在把长文压缩成短帖，请稍候…"
     return None
+
+
+def _handle_post_approve(
+    conn: sqlite3.Connection,
+    config: Config,
+    raw_id: str,
+    *,
+    runner: Optional[Callable[..., Any]] = None,
+) -> str:
+    """长文审核「✅ 通过并发布」：走 orbit article 长文通道发布。"""
+    try:
+        pid = int(raw_id)
+    except (TypeError, ValueError):
+        return "帖子 ID 无效。"
+    row = conn.execute(
+        "SELECT id, status, post_kind, approval_status, content_id FROM posts WHERE id = ?",
+        (pid,),
+    ).fetchone()
+    if row is None:
+        return f"未找到帖子 #{pid}。"
+    status = str(row["status"] or "")
+    approval = str(row["approval_status"] or "")
+    if status == "published" and row["content_id"]:
+        return f"✅ 帖子 #{pid} 已发布过（contentId={row['content_id']}），不用重复点。"
+    if not (str(row["post_kind"] or "") == "long" and approval == "pending" and status == "ready"):
+        return f"帖子 #{pid} 当前不在待审核状态（{status or '-'} / {approval or '无审核'}），未执行发布。"
+    from . import publisher as publisher_mod
+    res = publisher_mod.publish_long_article(conn, config, pid, runner=runner)
+    if res.get("ok"):
+        cid = res.get("content_id") or "（未解析到 contentId）"
+        return f"✅ 长文 #{pid} 已发布：{res.get('title') or ''}（contentId={cid}）"
+    return (
+        f"❌ 长文 #{pid} 发布失败：{res.get('error') or '未知错误'}"
+        f"（保持待审核，可再点按钮重试；/skip {pid} 可跳过）"
+    )
+
+
+def _handle_post_reject(conn: sqlite3.Connection, config: Config, raw_id: str) -> str:
+    """长文审核「❌ 不发」：标记 skipped / rejected。"""
+    try:
+        pid = int(raw_id)
+    except (TypeError, ValueError):
+        return "帖子 ID 无效。"
+    row = conn.execute(
+        "SELECT id, status, post_kind, approval_status FROM posts WHERE id = ?", (pid,)
+    ).fetchone()
+    if row is None:
+        return f"未找到帖子 #{pid}。"
+    status = str(row["status"] or "")
+    if status == "published":
+        return f"帖子 #{pid} 已经发布，不能再拒绝。"
+    if _is_long_pending(dict(row)):
+        now_s = now_iso(getattr(config, "tz", None))
+        conn.execute(
+            "UPDATE posts SET status = 'skipped', approval_status = 'rejected', "
+            "last_error = ?, updated_at = ? WHERE id = ?",
+            ("人工在 TG 拒绝发布（长文审核）", now_s, pid),
+        )
+        conn.commit()
+        return f"🚫 已拒绝：长文 #{pid} 不会发布（状态改为已跳过）。"
+    return f"帖子 #{pid} 当前不在待审核状态，无需拒绝。"
+
+
+def _handle_post_shorten(
+    conn: sqlite3.Connection,
+    config: Config,
+    llm: Any,
+    raw_id: str,
+) -> str:
+    """长文审核「✂️ 改短帖自动发」：AI 压到 ≤500 字后按短帖走自动发布。"""
+    try:
+        pid = int(raw_id)
+    except (TypeError, ValueError):
+        return "帖子 ID 无效。"
+    row = conn.execute("SELECT * FROM posts WHERE id = ?", (pid,)).fetchone()
+    if row is None:
+        return f"未找到帖子 #{pid}。"
+    post = dict(row)
+    if not _is_long_pending(post):
+        return f"帖子 #{pid} 当前不在待审核状态，无需改短帖。"
+    final_text = str(post.get("final_text") or "").strip()
+    if not final_text:
+        return f"帖子 #{pid} 正文为空，无法压缩。"
+    if llm is None or not hasattr(llm, "generate_text"):
+        return "❌ 当前没有可用的 LLM，无法自动压缩；可点「不发」或手动处理。"
+    prompt = (
+        "把下面这篇长文压缩改写成一则 OKX 星球短帖正文：\n"
+        "- 总长度 ≤480 字（JS 长度：中文/标点各算 1 字），不要超 500；\n"
+        "- 保留开头钩子、核心观点与关键数据、第一人称口吻；\n"
+        "- 不要冒号小标题、不要问答体、不要祈使句荐单、不要站外引流；\n"
+        "- 结尾必须保留原文的免责声明句（⚠️ 开头那句）；\n"
+        "- 只输出正文，不要任何解释或标题。\n\n"
+        "【长文正文】\n" + final_text
+    )
+    try:
+        res = llm.generate_text(prompt, system="你是严谨的中文财经短帖编辑。", effort="high")
+    except Exception as e:  # noqa: BLE001
+        return f"❌ 压缩失败：{type(e).__name__}: {e}（帖子仍待审核，可重试或点「不发」）"
+    text: Any = getattr(res, "text", None)
+    if text is None and isinstance(res, Mapping):
+        text = res.get("text")
+    if text is None:
+        text = str(res or "")
+    text = str(text).strip()
+    if text.startswith("```"):
+        lines = text.split("\n")
+        if lines and lines[0].startswith("```"):
+            lines = lines[1:]
+        if lines and lines[-1].strip() == "```":
+            lines = lines[:-1]
+        text = "\n".join(lines).strip()
+    js_len = len(text.encode("utf-16-le")) // 2 if text else 0
+    if not text or js_len > 500:
+        return f"❌ 压缩结果 {js_len} 字，仍超过短帖 500 字上限，未改状态；可再点一次或点「不发」。"
+    try:
+        from .rules import check_disclaimer
+        disc_ok, _disc_msg = check_disclaimer(text, post.get("format_type"))
+    except Exception:  # noqa: BLE001
+        disc_ok = True
+    if not disc_ok:
+        return "❌ 压缩结果缺少规范风险提示句（⚠️…），未改状态；可再点一次或点「不发」。"
+    now_s = now_iso(getattr(config, "tz", None))
+    conn.execute(
+        "UPDATE posts SET post_kind = 'short', final_text = ?, approval_status = 'approved', "
+        "status = 'ready', last_error = NULL, updated_at = ? WHERE id = ?",
+        (text, now_s, pid),
+    )
+    conn.commit()
+    return (
+        f"✅ 已压成短帖（{js_len} 字）并标为待发布：下个调度 tick 会按短帖自动发布"
+        f"（仍受 25 分钟间隔等门禁约束）；不想发可 /skip {pid}。"
+    )
 
 
 def _handle_callback_query(
@@ -1361,6 +1638,12 @@ def _handle_callback_query(
         )
     if data_s.startswith("post:view:"):
         return _build_post_detail(conn, config, data_s.split(":", 2)[2])
+    if data_s.startswith("post:approve:"):
+        return _handle_post_approve(conn, config, data_s.split(":", 2)[2], runner=runner)
+    if data_s.startswith("post:reject:"):
+        return _handle_post_reject(conn, config, data_s.split(":", 2)[2])
+    if data_s.startswith("post:shorten:"):
+        return _handle_post_shorten(conn, config, llm, data_s.split(":", 2)[2])
     parts = data_s.split(":")
     if len(parts) >= 2 and parts[0] == "cfm":
         cfm_action = parts[1]
@@ -1901,10 +2184,15 @@ def run_once(
                 _send_bot_reply(tg, reply, cb_chat_id)
                 stats["replies_sent"] += 1
                 if (
-                    cb_data.startswith("cfm:")
-                    and (str(reply).startswith("✅") or str(reply).startswith("已取消"))
-                    and hasattr(tg, "edit_message_reply_markup")
-                ):
+                    (
+                        cb_data.startswith("cfm:")
+                        and (str(reply).startswith("✅") or str(reply).startswith("已取消"))
+                    )
+                    or (
+                        cb_data.startswith(("post:approve:", "post:reject:", "post:shorten:"))
+                        and (str(reply).startswith("✅") or str(reply).startswith("🚫"))
+                    )
+                ) and hasattr(tg, "edit_message_reply_markup"):
                     try:
                         tg.edit_message_reply_markup(
                             chat_id=cb_chat_id, message_id=cb_msg.get("message_id")

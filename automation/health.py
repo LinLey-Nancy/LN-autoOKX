@@ -6,7 +6,9 @@
 2. Agent Chrome CDP（GET <cdp_url>/json/version，短超时，不抛异常）
 3. 登录态（只读子进程调用 python -m orbit whoami，解析输出）
 4. 最近已发帖是否有 review_state=3 或 topic_alive=0
-5. probe_login_state：每日早报用的主动登录态巡检（必要时启动 Agent Chrome）
+5. probe_login_state：每日早报用的主动登录态巡检（必要时启动 Agent Chrome；
+   未登录时保留 Agent Chrome 并进入「等待登录」状态，由调度器每 tick 轮询，
+   直到检测到登录成功或超时，详见 LOGIN_WAIT_KEY 相关函数）
 """
 
 from __future__ import annotations
@@ -18,12 +20,13 @@ import sqlite3
 import subprocess
 import sys
 import urllib.request
+from datetime import datetime, timedelta
 from typing import Any, Callable, Dict, List, Mapping, Optional
 
 from orbit import api
 
 from . import db as dbmod
-from .config import Config, now_iso
+from .config import Config, get_tz, now_iso, parse_datetime
 
 
 def _clip(text: Any, n: int = 300) -> str:
@@ -261,6 +264,137 @@ def check_login(
     }
 
 
+# ---------------------------------------------------------------------------
+# 3.5) 等待登录状态（跨 tick 轮询状态机）
+# ---------------------------------------------------------------------------
+# 设计：检测到未登录 / token 失效时，不关闭 Agent Chrome，而在 settings 写入
+# login_wait_state（含 since / deadline / source / started_by_us / detail）。
+# 之后每个调度 tick 检查一次：
+#   - 登录成功  → 清状态、关闭「我们启动的」Chrome、发恢复通知，后续任务照常调度；
+#   - 仍未登录  → 保持窗口打开，什么都不做（不重复告警）；
+#   - Chrome 被关 / 超时 → 清状态、发提醒/告警，停止等待。
+# 等待期间 capture.stop_chrome 会跳过关闭，防止其他流程把窗口关掉。
+
+LOGIN_WAIT_KEY = "login_wait_state"
+DEFAULT_LOGIN_WAIT_TIMEOUT_MIN = 120
+
+# 明确是登录态问题的措辞（未登录 / token 失效 / 被踢下线）；
+# 「whoami 超时 / 执行失败」这类运行异常不算，避免误把检查失败当成未登录。
+_LOGIN_FAILED_RE = re.compile(
+    r"未登录|登录失败|登录已过期|登录失效|(?<!\d)805(?!\d)|token verification failed|userlogout=1",
+    re.IGNORECASE,
+)
+
+
+def login_wait_timeout_min(conn: Optional[sqlite3.Connection]) -> int:
+    """等待登录的最长时间（分钟），可由 settings.login_wait_timeout_min 覆盖，默认 120。"""
+    if conn is None:
+        return DEFAULT_LOGIN_WAIT_TIMEOUT_MIN
+    try:
+        raw = dbmod.get_setting(conn, "login_wait_timeout_min", "") or ""
+        val = int(str(raw).strip())
+        if val > 0:
+            return val
+    except Exception:  # noqa: BLE001
+        pass
+    return DEFAULT_LOGIN_WAIT_TIMEOUT_MIN
+
+
+def get_login_wait(conn: sqlite3.Connection) -> Optional[Dict[str, Any]]:
+    """读取当前「等待登录」状态；没有 / 损坏时返回 None。"""
+    try:
+        raw = dbmod.get_setting(conn, LOGIN_WAIT_KEY, "") or ""
+    except Exception:  # noqa: BLE001
+        return None
+    if not raw.strip():
+        return None
+    try:
+        data = json.loads(raw)
+    except (ValueError, TypeError):
+        return None
+    if not isinstance(data, dict) or not data.get("since"):
+        return None
+    return data
+
+
+def clear_login_wait(conn: sqlite3.Connection) -> None:
+    """清除「等待登录」状态（幂等）。"""
+    try:
+        dbmod.set_setting(conn, LOGIN_WAIT_KEY, "")
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def set_login_wait(
+    conn: sqlite3.Connection,
+    *,
+    now_s: str,
+    timeout_min: int = DEFAULT_LOGIN_WAIT_TIMEOUT_MIN,
+    source: str = "",
+    started_by_us: bool = False,
+    detail: str = "",
+) -> Optional[Dict[str, Any]]:
+    """写入「等待登录」状态，返回写入的状态 dict（失败返回 None）。"""
+    now_dt = parse_datetime(now_s)
+    if now_dt is None:
+        return None
+    deadline_s = (now_dt + timedelta(minutes=max(1, int(timeout_min)))).isoformat(
+        timespec="seconds"
+    )
+    state = {
+        "since": now_dt.isoformat(timespec="seconds"),
+        "deadline": deadline_s,
+        "source": str(source or ""),
+        "started_by_us": bool(started_by_us),
+        "detail": _clip(detail, 200),
+    }
+    try:
+        dbmod.set_setting(conn, LOGIN_WAIT_KEY, json.dumps(state, ensure_ascii=False))
+    except Exception:  # noqa: BLE001
+        return None
+    return state
+
+
+def login_probe_verdict(res: Any) -> Dict[str, Any]:
+    """把 check_login / 注入 login_checker / _normalize_login_result 的结果归一化。
+
+    返回 {login_ok, needs_login, detail, logged_in, token_invalid_805, can_post}：
+    - login_ok：已登录且可发帖（与 probe_login_state 原判定一致）；
+    - needs_login：明确是登录态问题（未登录 / token 失效），需要用户重新登录；
+      门禁拦截（can_post=False）、Chrome 不可用、whoami 运行异常都不算。
+    """
+    norm = res if isinstance(res, Mapping) else {}
+    raw = norm.get("raw") if isinstance(norm.get("raw"), Mapping) else {}
+    logged_in = norm.get("logged_in", raw.get("logged_in"))
+    token_bad = bool(norm.get("token_invalid_805", raw.get("token_invalid_805", False)))
+    can_post = norm.get("can_post", raw.get("can_post"))
+    status_s = str(norm.get("status") or "").strip().lower()
+    login_ok = (
+        status_s == "ok"
+        and logged_in is not False
+        and not token_bad
+        and can_post is not False
+    )
+    detail = str(norm.get("detail") or "").strip() or (
+        "已登录，可发帖" if login_ok else "登录态异常"
+    )
+    chrome_unavailable = bool(raw.get("chrome_unavailable"))
+    looks_login_issue = bool(_LOGIN_FAILED_RE.search(detail))
+    needs_login = (
+        not login_ok
+        and not chrome_unavailable
+        and (token_bad or (logged_in is False and looks_login_issue))
+    )
+    return {
+        "login_ok": login_ok,
+        "needs_login": needs_login,
+        "detail": detail,
+        "logged_in": logged_in,
+        "token_invalid_805": token_bad,
+        "can_post": can_post,
+    }
+
+
 def probe_login_state(
     conn: Optional[sqlite3.Connection],
     config: Config,
@@ -270,14 +404,19 @@ def probe_login_state(
     chrome_stopper: Optional[Callable[..., Any]] = None,
     login_checker: Optional[Callable[..., Any]] = None,
     timeout: float = 60.0,
+    now: Any = None,
+    source: str = "login_probe",
 ) -> Dict[str, Any]:
-    """主动巡检 OKX 登录态：必要时启动 Agent Chrome，巡检后关闭自己启动的 Chrome。
+    """主动巡检 OKX 登录态：必要时启动 Agent Chrome。
 
     用于每日早报里的登录态检查，避免用户每天手动 /health 才发现登录失效。
     返回 {status, login_ok, logged_in, chrome_ok, chrome_started, detail}：
-    - login_ok=True：已登录且可发帖；
+    - login_ok=True：已登录且可发帖（自己启动的 Chrome 照常关闭，并清掉等待登录状态）；
     - login_ok=False：明确未登录 / token 失效 / 被门禁拦截；
     - login_ok=None：Agent Chrome 不可用或检查异常，无法判定。
+
+    未登录且是登录态问题（needs_login）时：**不关闭 Chrome**（chrome_kept=True），
+    并在 settings 写入 login_wait_state，交给调度器 tick 轮询直到用户登录成功或超时。
     """
     from . import capture as capture_mod
 
@@ -288,6 +427,11 @@ def probe_login_state(
             return bool(capture_mod._call_hook(checker, config))
         except Exception:  # noqa: BLE001
             return False
+
+    now_dt = parse_datetime(now) if now is not None else None
+    if now_dt is None:
+        now_dt = datetime.now(get_tz(getattr(config, "tz", None)))
+    now_s = now_dt.isoformat(timespec="seconds")
 
     was_running = _check_chrome()
     chrome_started = False
@@ -305,17 +449,17 @@ def probe_login_state(
         except Exception as e:  # noqa: BLE001
             chrome_ok, chrome_err = False, f"{type(e).__name__}: {e}"
 
+    result: Dict[str, Any] = {
+        "status": "warn",
+        "login_ok": None,
+        "logged_in": None,
+        "chrome_ok": False,
+        "chrome_started": chrome_started,
+        "detail": f"Agent Chrome 不可用：{chrome_err or 'CDP 不可达'}",
+        "needs_login": False,
+    }
     try:
-        if not chrome_ok:
-            result: Dict[str, Any] = {
-                "status": "warn",
-                "login_ok": None,
-                "logged_in": None,
-                "chrome_ok": False,
-                "chrome_started": chrome_started,
-                "detail": f"Agent Chrome 不可用：{chrome_err or 'CDP 不可达'}",
-            }
-        else:
+        if chrome_ok:
             try:
                 if login_checker is not None:
                     res = capture_mod._call_hook(login_checker, config)
@@ -327,35 +471,59 @@ def probe_login_state(
                     "detail": f"登录态检查异常：{type(e).__name__}: {e}",
                     "raw": {},
                 }
-            norm = res if isinstance(res, Mapping) else {}
-            raw = norm.get("raw") if isinstance(norm.get("raw"), Mapping) else {}
-            logged_in = norm.get("logged_in", raw.get("logged_in"))
-            token_bad = bool(norm.get("token_invalid_805", raw.get("token_invalid_805", False)))
-            can_post = norm.get("can_post", raw.get("can_post"))
-            status_s = str(norm.get("status") or "").strip().lower()
-            login_ok = (
-                status_s == "ok"
-                and logged_in is not False
-                and not token_bad
-                and can_post is not False
-            )
-            detail = str(norm.get("detail") or "").strip() or (
-                "已登录，可发帖" if login_ok else "登录态异常"
-            )
+            verdict = login_probe_verdict(res)
+            login_ok = verdict["login_ok"]
             result = {
                 "status": "ok" if login_ok else "warn",
                 "login_ok": login_ok,
-                "logged_in": logged_in,
+                "logged_in": verdict["logged_in"],
+                "needs_login": verdict["needs_login"],
                 "chrome_ok": True,
                 "chrome_started": chrome_started,
-                "detail": detail,
+                "detail": verdict["detail"],
             }
     finally:
-        if chrome_started:
-            try:
-                capture_mod.stop_chrome(config, chrome_stopper=chrome_stopper)
-            except Exception:  # noqa: BLE001
-                pass
+        try:
+            # 未登录（明确是登录态问题）→ 保留 Chrome 给用户登录，写等待登录状态；
+            # 已登录 → 清掉等待状态；其余情况照旧：自己启动的 Chrome 关掉。
+            keep_chrome = bool(
+                result.get("chrome_ok")
+                and result.get("login_ok") is False
+                and result.get("needs_login")
+            )
+            if keep_chrome:
+                kept = False
+                if conn is not None:
+                    prev = get_login_wait(conn)
+                    started_by_us = bool(chrome_started) or bool(
+                        (prev or {}).get("started_by_us")
+                    )
+                    state = set_login_wait(
+                        conn,
+                        now_s=now_s,
+                        timeout_min=login_wait_timeout_min(conn),
+                        source=source,
+                        started_by_us=started_by_us,
+                        detail=str(result.get("detail") or ""),
+                    )
+                    if state is not None:
+                        result["login_wait"] = state
+                        kept = True
+                else:
+                    kept = True
+                if kept:
+                    result["chrome_kept"] = True
+                elif chrome_started:
+                    # 等待状态写入失败：退回旧行为关闭 Chrome，避免窗口失控常驻
+                    capture_mod.stop_chrome(config, chrome_stopper=chrome_stopper, force=True)
+            else:
+                # 先清等待状态再关 Chrome：等待状态会挡住 stop_chrome
+                if result.get("login_ok") is True and conn is not None:
+                    clear_login_wait(conn)
+                if chrome_started:
+                    capture_mod.stop_chrome(config, chrome_stopper=chrome_stopper)
+        except Exception:  # noqa: BLE001
+            pass
 
     if conn is not None:
         try:
@@ -365,7 +533,7 @@ def probe_login_state(
                 "ok" if result.get("login_ok") else "warn",
                 _clip(result.get("detail"), 300),
                 raw={k: v for k, v in result.items() if k != "detail"},
-                checked_at=now_iso(getattr(config, "tz", None)),
+                checked_at=now_s,
             )
         except Exception:  # noqa: BLE001
             pass

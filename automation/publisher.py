@@ -677,11 +677,17 @@ def publish_post(
             pass
 
     def _close_chrome_once() -> None:
-        """本次流程使用过/尝试过 Chrome 时，best-effort 关闭一次（幂等，所有出口都会调用）。"""
+        """本次流程使用过/尝试过 Chrome 时，best-effort 关闭一次（幂等，所有出口都会调用）。
+
+        等待用户登录期间（settings.login_wait_state 未过期）不关闭，窗口留给用户登录。
+        """
         nonlocal chrome_closed
         if chrome_closed:
             return
         if not close_chrome or not (attempted or chrome_used):
+            return
+        if health_mod.get_login_wait(conn):
+            # 等待登录中：Chrome 保留打开，由调度器 tick 轮询登录是否恢复
             return
         chrome_closed = True
         if chrome_stopper is not None:
@@ -768,8 +774,16 @@ def publish_post(
     final_text = str(_row_get(post, "final_text") or "").strip()
     if not _check("final_text", bool(final_text), f"final_text 长度={len(final_text)}"):
         return _block("final_text_empty", "帖子 final_text 为空，拒绝发布")
-    # 长文试验帖（post_kind=long）超过短帖发布器上限时提前拦截并说明原因，避免 orbit post  cryptic 失败
+    # 长文试验帖（post_kind=long）：先看人工审核状态（TG 通过后才走 orbit article 发布）；
+    # 未经审核的长文不在自动发布循环里处理。
     post_kind = str(_row_get(post, "post_kind") or "short").strip().lower()
+    approval_status = str(_row_get(post, "approval_status") or "").strip().lower()
+    if post_kind == "long" and approval_status == "pending":
+        return _block(
+            "awaiting_approval",
+            "长文待人工审核：请在 TG 长文审核消息里点「通过并发布」或「不发」",
+        )
+    # 长文试验帖（post_kind=long）超过短帖发布器上限时提前拦截并说明原因，避免 orbit post  cryptic 失败
     long_js_len = len(final_text.encode("utf-16-le")) // 2 if final_text else 0
     if post_kind == "long" and long_js_len > 500:
         return _block(
@@ -827,8 +841,17 @@ def publish_post(
     # 自动截图后 Chrome 可能已被关闭，这里在真实发布流程里先确保 Chrome 可用
     # （不可用则自动启动，并复用 capture 的 checker/starter/stopper 钩子便于离线测试）。
     ensure_needed = chrome_checker is not None or (runner is None and health_checker is None)
+    chrome_was_running = False
     if ensure_needed:
         chrome_used = True
+        try:
+            chrome_was_running = bool(
+                capture_mod._call_hook(
+                    chrome_checker or capture_mod.default_chrome_checker, config
+                )
+            )
+        except Exception:  # noqa: BLE001
+            chrome_was_running = False
         try:
             chrome_ok, chrome_err = capture_mod.ensure_chrome(
                 config, runner=None,
@@ -851,8 +874,35 @@ def publish_post(
             )
     login = _run_login_check(config, health_checker, conn=conn)
     if not _check("login", login["ok"], login["detail"]):
+        verdict = health_mod.login_probe_verdict(login)
+        needs_login = bool(verdict.get("needs_login"))
         reason = "login_invalid" if (login.get("token_invalid_805") or login.get("logged_in") is False) else "cannot_post"
         msg = f"登录态检查未通过：{login['detail']}（帖子保持 ready，恢复登录后可续发）"
+        if needs_login and chrome_used:
+            # 明确是登录态问题：Chrome 保留打开 + 进入等待登录状态，
+            # 由调度器 tick 轮询直到用户登录成功（只通知，不自动补发）。
+            # 已在等待中就不重写状态（避免每次重试都重置超时截止时间）。
+            existing = health_mod.get_login_wait(conn)
+            existing_dl = None
+            if existing:
+                existing_dl = parse_datetime(str(existing.get("deadline") or ""))
+            fresh_wait = bool(existing is not None and (existing_dl is None or existing_dl > now_dt))
+            if not fresh_wait:
+                try:
+                    health_mod.set_login_wait(
+                        conn,
+                        now_s=now_s,
+                        timeout_min=health_mod.login_wait_timeout_min(conn),
+                        source=f"publish:{pid}",
+                        started_by_us=bool(chrome_used and not chrome_was_running),
+                        detail=str(login.get("detail") or ""),
+                    )
+                except Exception:  # noqa: BLE001
+                    pass
+            msg += (
+                "\n自动化 Chrome 已保留打开，请到任务栏点开自动化 Chrome 窗口，"
+                "在 okx.com 登录；登录成功后会自动检测并通知。"
+            )
         return _block(
             reason, msg, persist_error=True,
             alert_key=f"publish_login_invalid:{pid}",
@@ -1113,8 +1163,225 @@ def publish_post(
         _close_chrome_once()
 
 
+STEP_PUBLISH_ARTICLE = "publish_article"
+
+
+def build_article_command(
+    title: str,
+    md_file: Any,
+    *,
+    publish_id: Optional[str] = None,
+    dry_run: bool = False,
+) -> List[str]:
+    """组装 `python -m orbit article ...` 命令参数列表（长文通道）。"""
+    cmd: List[str] = [
+        sys.executable, "-m", "orbit", "article",
+        "--title", str(title), "--file", str(md_file),
+    ]
+    if publish_id:
+        cmd.extend(["--publish-id", str(publish_id)])
+    cmd.append("--dry-run" if dry_run else "--yes")
+    return cmd
+
+
+def publish_long_article(
+    conn: sqlite3.Connection,
+    config: Config,
+    post_id: Any,
+    *,
+    runner: Optional[Callable[..., Any]] = None,
+    api_client: Any = None,
+    now: Any = None,
+    timeout: float = DEFAULT_TIMEOUT_SEC,
+    readback_delay_sec: float = 0.0,
+    chrome_checker: Optional[Callable[..., Any]] = None,
+    chrome_starter: Optional[Callable[..., Any]] = None,
+    chrome_stopper: Optional[Callable[..., Any]] = None,
+) -> Dict[str, Any]:
+    """TG 人工审核通过后发布长文（走 `orbit article` 长文通道）。
+
+    仅用于 post_kind=long 且 approval_status=pending 的帖子：
+    先 dry-run 校验 → --yes 发布（复用同一 publish_id 防重复）→ 解析 contentId →
+    best-effort 回读 → posts 置 published / approval_status=approved。
+    失败时保持 ready+pending，返回 error，可在 TG 再点一次「通过并发布」重试。
+    """
+    tz_name = getattr(config, "tz", None)
+    now_dt = _now_dt(now, config)
+    now_s = _iso(now_dt, config)
+    started_iso = now_s
+    started_mono = time.monotonic()
+
+    def _record(status: str, summary: str, error_text: Optional[str] = None) -> None:
+        try:
+            dbmod.record_step_run(
+                conn, STEP_PUBLISH_ARTICLE, post_id=pid,
+                started_at=started_iso, finished_at=now_s,
+                duration_ms=max(0, int((time.monotonic() - started_mono) * 1000)),
+                status=status, summary=_clip(summary, 500),
+                error_text=_clip(error_text, 1200) if error_text else None,
+            )
+        except Exception:  # noqa: BLE001
+            pass
+
+    try:
+        pid = int(post_id)
+    except (TypeError, ValueError):
+        return {"status": "error", "ok": False, "post_id": post_id, "error": "无效的帖子 ID"}
+    row = conn.execute("SELECT * FROM posts WHERE id = ?", (pid,)).fetchone()
+    if row is None:
+        return {"status": "error", "ok": False, "post_id": pid, "error": f"帖子不存在：{pid}"}
+    post = dict(row)
+    post_kind = str(post.get("post_kind") or "short").strip().lower()
+    approval_status = str(post.get("approval_status") or "").strip().lower()
+    post_status = str(post.get("status") or "").strip().lower()
+    if post_kind != "long":
+        return {"status": "blocked", "ok": False, "post_id": pid, "reason": "not_long",
+                "error": "不是长文帖，不能走长文发布"}
+    if post_status == "published" and post.get("content_id"):
+        return {"status": "published", "ok": True, "post_id": pid,
+                "content_id": post.get("content_id"), "already": True,
+                "message": f"长文 #{pid} 已发布过（contentId={post.get('content_id')}）"}
+    if approval_status != "pending":
+        return {"status": "blocked", "ok": False, "post_id": pid, "reason": "not_pending",
+                "error": f"审核状态为「{approval_status or '无'}」，不在待审核状态，不能发布"}
+    final_text = str(post.get("final_text") or "").strip()
+    if not final_text:
+        return {"status": "blocked", "ok": False, "post_id": pid, "reason": "empty_text",
+                "error": "正文为空，不能发布"}
+    title = str(post.get("article_title") or "").strip()
+    if not title:
+        try:
+            from . import pipeline as pipeline_mod
+            title = pipeline_mod.derive_article_title(post)
+        except Exception:  # noqa: BLE001
+            title = f"LinLey 长文复盘 {post.get('post_date') or ''}".strip()
+    publish_id = str(post.get("publish_id") or "").strip() or str(uuid.uuid4())
+    # 先落 publish_id：失败重试复用同一个，避免重复发布
+    conn.execute(
+        "UPDATE posts SET publish_id = ?, updated_at = ? WHERE id = ?",
+        (publish_id, now_s, pid),
+    )
+    conn.commit()
+
+    # 真实发布路径需要 Agent Chrome（browser-harness 走页面上下文）
+    chrome_used = False
+    was_running = False
+    if runner is None:
+        chrome_used = True
+        try:
+            checker = chrome_checker or capture_mod.default_chrome_checker
+            was_running = bool(capture_mod._call_hook(checker, config))
+        except Exception:  # noqa: BLE001
+            was_running = False
+        try:
+            chrome_ok, chrome_err = capture_mod.ensure_chrome(
+                config, runner=None,
+                chrome_checker=chrome_checker, chrome_starter=chrome_starter,
+            )
+        except Exception as e:  # noqa: BLE001
+            chrome_ok, chrome_err = False, f"{type(e).__name__}: {e}"
+        if not chrome_ok:
+            _record("error", "长文发布前 Chrome 未就绪", chrome_err or "CDP 不可达")
+            return {"status": "blocked", "ok": False, "post_id": pid,
+                    "reason": "chrome_unavailable",
+                    "error": f"Agent Chrome 未就绪：{chrome_err or 'CDP 不可达'}"}
+
+    tmp_dir_obj: Optional[tempfile.TemporaryDirectory] = None
+    try:
+        tmp_dir_obj = tempfile.TemporaryDirectory(prefix="orbit_article_")
+        md_path = Path(tmp_dir_obj.name) / f"post_{pid}.md"
+        md_path.write_text(final_text, encoding="utf-8")
+
+        dry_cmd = build_article_command(title, md_path, publish_id=publish_id, dry_run=True)
+        dry_res = run_orbit_command(runner, dry_cmd, config, timeout=timeout)
+        if not _result_ok(dry_res):
+            err = _proc_error_text(dry_res)
+            _record("error", f"长文 dry-run 校验失败：{err}", err)
+            return {"status": "error", "ok": False, "post_id": pid, "title": title,
+                    "error": f"dry-run 校验失败：{err}"}
+
+        pub_cmd = build_article_command(title, md_path, publish_id=publish_id, dry_run=False)
+        res = run_orbit_command(runner, pub_cmd, config, timeout=timeout)
+        output_text = str(res.get("output") or "")
+        if not _result_ok(res):
+            err = _proc_error_text(res)
+            err_clip = _clip(err, 1000)
+            conn.execute(
+                "UPDATE posts SET last_error = ?, updated_at = ? WHERE id = ?",
+                (err_clip, now_s, pid),
+            )
+            conn.commit()
+            if _looks_login_invalid(err):
+                try:
+                    health_mod.set_login_wait(
+                        conn,
+                        now_s=now_s,
+                        timeout_min=health_mod.login_wait_timeout_min(conn),
+                        source=f"publish_article:{pid}",
+                        started_by_us=bool(chrome_used and not was_running),
+                        detail="登录态失效（长文发布）",
+                    )
+                except Exception:  # noqa: BLE001
+                    pass
+            _record("error", f"长文发布失败：{err}", err)
+            return {"status": "error", "ok": False, "post_id": pid, "title": title,
+                    "error": f"发布失败：{err}"}
+    finally:
+        if tmp_dir_obj is not None:
+            try:
+                tmp_dir_obj.cleanup()
+            except Exception:  # noqa: BLE001
+                pass
+        if chrome_used:
+            try:
+                capture_mod.stop_chrome(config, chrome_stopper=chrome_stopper)
+            except Exception:  # noqa: BLE001
+                pass
+
+    content_id = extract_content_id(output_text)
+    review_state = None
+    readback_error: Optional[str] = None
+    if content_id:
+        try:
+            if readback_delay_sec and float(readback_delay_sec) > 0:
+                time.sleep(float(readback_delay_sec))
+            client = api_client or orbit_api
+            raw_detail = client.content_detail(content_id)
+            info = metrics_mod.extract_detail(raw_detail)
+            review_state = info.get("review_state") if info else None
+        except Exception as e:  # noqa: BLE001
+            readback_error = f"{type(e).__name__}: {e}"
+    conn.execute(
+        "UPDATE posts SET status = 'published', approval_status = 'approved', "
+        "actual_at = ?, content_id = ?, publish_id = ?, "
+        "review_state = COALESCE(?, review_state), last_error = ?, updated_at = ? WHERE id = ?",
+        (
+            now_s,
+            content_id if content_id else None,
+            publish_id,
+            review_state,
+            _clip(f"回读失败：{readback_error}", 1000) if readback_error else None,
+            now_s,
+            pid,
+        ),
+    )
+    conn.commit()
+    _record("ok", f"长文发布成功 content_id={content_id or '-'}（标题：{title}）")
+    return {
+        "status": "published",
+        "ok": True,
+        "post_id": pid,
+        "content_id": content_id or None,
+        "title": title,
+        "publish_id": publish_id,
+        "actual_at": now_s,
+        "readback_error": readback_error,
+    }
+
+
 __all__ = [
     "STEP_PUBLISH",
+    "STEP_PUBLISH_ARTICLE",
     "MIN_INTERVAL_FLOOR_MIN",
     "AUTO_PUBLISH_MODES",
     "READBACK_RETRY_DELAYS",
@@ -1123,6 +1390,8 @@ __all__ = [
     "extract_activity_keys",
     "extract_content_id",
     "build_post_command",
+    "build_article_command",
     "run_orbit_command",
     "publish_post",
+    "publish_long_article",
 ]

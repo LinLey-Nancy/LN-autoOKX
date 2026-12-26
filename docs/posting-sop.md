@@ -122,6 +122,7 @@ curl -s -x http://127.0.0.1:7897 "https://www.okx.com/api/v5/public/open-interes
 
 - 用 browser-harness + Agent Chrome（`BH_OWNER=claude`，新标签归自己，不会碰发帖用的 `okx` 标签）：`~/.local/bin/browser-harness.exe <<'PY' … PY`（Python 片段里用 `new_tab(url)` / `goto_url(url)` / `wait_for_load()` / `js("…")` / `capture_screenshot(path)`；`sleep` 要 `import time; time.sleep(n)`）。
 - **用完关闭（2026-12-21 用户要求）**：查完新闻 / 截完图 / 发完帖后，若短时间内不再用，务必运行 `bash ~/.local/bin/browser-harness-chrome-stop` 关闭 Agent Chrome（否则 Chrome 越积越多）；下次要用再 `bash ~/.local/bin/browser-harness-chrome` 启动（登录态保留）。
+- **登录例外（2026-12-26 用户反馈，优先于上一条）**：检查 OKX 登录状态、或需要用户手动登录/验证码时，**绝不能关浏览器**。发现未登录就保持窗口开着并告诉用户「请登录」，等用户明确说登录好了/可以关了再关。
 - **只截公开信息**：CoinGecko 的 `/en/coins/bitcoin`、`/en/coins/ethereum`（首选，24H 走势图清楚）、新闻媒体标题页等。**不截**账户/持仓/资产/交易面板页面（自己的账户面板永远禁截）；不伪造截图；不裁剪误导；不反复用同一张图（每次重截）。
 - **爆料/吃瓜引用例外（明文）**：可引用已公开流传的截图（如 X 上的截图、用户发来的截图），但必须：① 彻底打码（昵称、头像、UID、钱包地址、合约地址、订单号/仓位 ID、tx hash、API/子账户名、真实姓名/机构/工牌/办公地、第三人、余额+开仓价+时间等可反查组合；不露首尾、不用可还原的模糊，必要时裁掉；做不到就只文字转述不配图）；② 注明「X 上流传的截图，12-19 下午」（不写 @、不贴链接、不写对方账号名）；③ 不裁剪误导、不伪造；④ 原作者要求删除则撤下。见 `topic-radar-and-content-mix.md` §3.1。
 - CoinGecko：首次有 Cookie 同意弹窗（点掉后才能渲染/截图），导航后等 4 秒 + `window.scrollTo(0, 520)` 再等 3 秒，图表区域才在视口里；用 `document.querySelectorAll('svg, canvas').length > 0` 判断图表已渲染，截完用 Read 看一眼。
