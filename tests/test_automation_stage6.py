@@ -1783,8 +1783,8 @@ class TestHealthReadabilityAndChromeStart(unittest.TestCase):
                 raw={"logged_in": False, "chrome_unavailable": True},
             )
             status = tg_bot_mod._build_status_text(conn, cfg)
-            self.assertIn("自动化 Chrome：没在运行", status)
-            self.assertIn("OKX 登录：暂时查不了", status)
+            self.assertIn("自动化 Chrome：未运行", status)
+            self.assertIn("OKX 登录：暂时无法查询", status)
             self.assertNotIn("http://127.0.0.1:9333", status)
             self.assertIn("chrome:start", str(getattr(status, "reply_markup", None)))
 
@@ -1802,8 +1802,8 @@ class TestHealthReadabilityAndChromeStart(unittest.TestCase):
             }
             health = tg_bot_mod._run_health_command(conn, cfg, health_runner=health_runner)
             self.assertIn("健康检查结果：warn（有提醒）", health)
-            self.assertIn("自动化 Chrome：没在运行", health)
-            self.assertIn("OKX 登录：暂时查不了", health)
+            self.assertIn("自动化 Chrome：未运行", health)
+            self.assertIn("OKX 登录：暂时无法查询", health)
             self.assertIn("chrome:start", str(getattr(health, "reply_markup", None)))
 
     def test_chrome_start_callback_starts_chrome_runs_health_and_keeps_window(self):

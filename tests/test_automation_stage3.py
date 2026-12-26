@@ -846,7 +846,7 @@ class TestTgBot(unittest.TestCase):
         tg_bot.run_once(self.conn, self.cfg, client=fake2, health_runner=health_runner)
         self.assertEqual(health_runner.call_count, 2)
         self.assertIn("健康检查结果：warn", fake2.sent[0]["text"])
-        self.assertIn("自动化 Chrome：没在运行，连不上（CDP 不可达）", fake2.sent[0]["text"])
+        self.assertIn("自动化 Chrome：未运行，连不上（CDP 不可达）", fake2.sent[0]["text"])
         self.assertIn("chrome:start", str(fake2.sent[0].get("reply_markup")))
         self.assertEqual(fake2.sent[1]["text"], fake2.sent[0]["text"])
 

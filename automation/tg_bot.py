@@ -377,18 +377,18 @@ def _describe_health_check(item: Any) -> str:
 
     if name == "chrome_cdp":
         if raw.get("on_demand") or "按需" in detail:
-            return "没在运行（按需启动，属正常；截图/发布前会自动拉起）"
+            return "未运行（按需启动，属正常；截图/发布前会自动拉起）"
         if st == "ok":
             return "已连接，正在运行"
         if st == "skipped":
             return "本次未检查"
         if st == "info":
-            return "没在运行（按需启动，属正常；截图/发布前会自动拉起）"
-        return "没在运行，连不上（CDP 不可达）"
+            return "未运行（按需启动，属正常；截图/发布前会自动拉起）"
+        return "未运行，连不上（CDP 不可达）"
 
     if name == "orbit_login":
         if raw.get("chrome_unavailable") or "Agent Chrome 未启动" in detail:
-            return "暂时查不了（自动化 Chrome 没在运行）"
+            return "暂时无法查询，自动化 Chrome 未运行"
         if raw.get("token_invalid_805"):
             return "登录已过期（token 失效），需要在 Chrome 里重新登录"
         if raw.get("can_post") is False:
@@ -467,7 +467,7 @@ def _format_health_reply(result: Mapping[str, Any]) -> BotReply:
     need_chrome = _chrome_start_needed(checks)
     if need_chrome:
         lines.append("")
-        lines.append("👉 自动化 Chrome 没在运行，所以登录状态也查不了。点下方按钮启动 Chrome 并自动检查登录。")
+        lines.append("👉 自动化 Chrome 未运行，所以登录状态暂时无法查询。点下方按钮启动 Chrome 并自动检查登录。")
         return BotReply("\n".join(lines), _chrome_start_keyboard(), parse_mode="HTML")
     return BotReply("\n".join(lines), parse_mode="HTML")
 
@@ -523,7 +523,7 @@ def _build_status_text(conn: sqlite3.Connection, config: Config) -> Any:
         lines.append(f"  {emoji} {_esc(label)}：{_esc(_describe_health_check(item))}")
     need_chrome = _chrome_start_needed(latest_health)
     if need_chrome:
-        lines.append("  👉 自动化 Chrome 没在运行，点下方按钮启动并恢复登录")
+        lines.append("  👉 自动化 Chrome 未运行，点下方按钮启动并恢复登录")
     lines.extend([
         "",
         "待办",
