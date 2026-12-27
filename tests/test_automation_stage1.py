@@ -835,6 +835,25 @@ class TestHealth(unittest.TestCase):
             finally:
                 conn.close()
 
+    def test_check_login_timeout_reports_network_slow_not_login_problem(self):
+        """whoami 里门禁接口 10 秒超时（ERR_TIMEOUT）：提示网络/代理慢，不能误报为登录问题。"""
+        out = (
+            "== modify-info（资料修改信息） ==\n{\"code\": \"0\", \"ok\": true}\n\n"
+            "== 星球账号状态（OrbitGuard 真实口径：GET /public/user-info?uid=<uid>） ==\n"
+            "    查询失败：{\n  \"ok\": false,\n  \"code\": \"ERR_TIMEOUT\",\n"
+            "  \"msg\": \"网络连接超时，等待时长已超过 10 秒\",\n  \"data\": null\n}\n"
+        )
+        with tempfile.TemporaryDirectory() as td:
+            cfg = make_config(Path(td))
+            res = health_mod.check_login(
+                cfg, runner=lambda c: {"returncode": 1, "output": out, "error": None}
+            )
+            self.assertEqual(res["name"], "orbit_login")
+            self.assertEqual(res["status"], "warn")
+            self.assertIn("门禁接口读取超时", res["detail"])
+            self.assertIn("自动重试", res["detail"])
+            self.assertNotIn("未登录", res["detail"])
+
     def test_run_health_skips_whoami_when_chrome_unreachable(self):
         """Chrome CDP 不可达时不再傻等 whoami 子进程（30~60s），按需未启动记 info，不再拖成 warn。"""
         with tempfile.TemporaryDirectory() as td:

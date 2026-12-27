@@ -1653,6 +1653,7 @@ def _handle_callback_query(
     health_runner: Optional[Callable[..., Dict[str, Any]]] = None,
     chrome_checker: Optional[Callable[..., Any]] = None,
     chrome_starter: Optional[Callable[..., Any]] = None,
+    api_client: Optional[Any] = None,
 ) -> str:
     """处理 inline 按钮回调：cmt:ai|ignore|reply:<rid>、cfm:accept|cancel:<rid>、post:view:<id>、today:show、chrome:start。"""
     data_s = str(data or "")
@@ -1691,19 +1692,25 @@ def _handle_callback_query(
                 pending.get("comment_row_id"),
                 pending.get("reply") or "",
                 runner=runner,
+                api_client=api_client,
             )
             if res.get("ok"):
                 _set_pending_reply(conn, None)
                 _set_manual_target(conn, None)
-                return (
+                msg = (
                     f"✅ 已回复 {res.get('author') or pending.get('author')}"
                     f"（comment_id={res.get('comment_id') or pending.get('comment_id')}）："
                     f"{res.get('reply') or pending.get('reply')}"
                 )
-            return (
-                f"❌ 回复发送失败：{res.get('error') or '未知错误'}。"
-                "待确认回复已保留，可再点「确认发送」重试，或点「取消」。"
+                if res.get("note"):
+                    msg += f"\n（{res.get('note')}）"
+                return msg
+            retry_hint = (
+                "已回读评论区确认还没发出，可放心再点「确认发送」重试，或点「取消」。"
+                if res.get("verified_absent")
+                else "待确认回复已保留，可再点「确认发送」重试，或点「取消」。"
             )
+            return f"❌ 回复发送失败：{res.get('error') or '未知错误'}。{retry_hint}"
         if cfm_action == "cancel":
             _set_manual_target(conn, None)
             if not pending:

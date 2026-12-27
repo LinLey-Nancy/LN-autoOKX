@@ -1410,6 +1410,76 @@ class TestCommentBatchButtons(unittest.TestCase):
             row2 = conn.execute("SELECT action, reply_status FROM comments WHERE id=?", (rid2,)).fetchone()
             self.assertNotEqual(row2["reply_status"], "sent")
 
+    def test_confirm_send_timeout_reads_back_and_avoids_false_failure(self):
+        """发送命令超时/回执异常时回读评论区：已发出→按成功入账（防重复）；确实没发→提示可放心重试。"""
+        import subprocess
+
+        def timeout_runner(cmd, cwd=None, env=None, timeout=None):
+            raise subprocess.TimeoutExpired(cmd, timeout or 120)
+
+        reply_text = "谢谢支持，一起关注后续变化。"
+
+        class _PostedApi:
+            def comments(self, content_id, size=20, cursor=None):
+                return {"commentList": [{"commentId": "CMTB-1", "replies": {"replyList": [
+                    {"commentId": "REPLY-1", "isAuthorSelf": "1", "comment": reply_text},
+                ]}}]}
+
+        class _EmptyApi:
+            def comments(self, content_id, size=20, cursor=None):
+                return {"commentList": [{"commentId": "CMTB-1", "replies": {"replyList": []}}]}
+
+        class _BrokenApi:
+            def comments(self, content_id, size=20, cursor=None):
+                raise RuntimeError("回读接口不可用")
+
+        def seed_pending(conn, rid):
+            tg_bot_mod._set_pending_reply(conn, {
+                "comment_row_id": rid, "comment_id": "CMTB-1", "content_id": "CB-1",
+                "author": "读者甲", "analysis": "", "reply": reply_text,
+            })
+
+        # 1) 命令超时但回复其实已发出 → 判成功 + 清 pending，提示已回读确认
+        with temp_env() as (root, cfg, conn):
+            _pid, rid = self._seed(conn, "1")
+            seed_pending(conn, rid)
+            reply = tg_bot_mod._handle_callback_query(
+                conn, cfg, f"cfm:accept:{rid}", runner=timeout_runner, api_client=_PostedApi(),
+            )
+            self.assertTrue(str(reply).startswith("✅"))
+            self.assertIn("回读确认回复已经发出", str(reply))
+            self.assertIn("REPLY-1", str(reply))
+            row = conn.execute("SELECT action, reply_status FROM comments WHERE id=?", (rid,)).fetchone()
+            self.assertEqual(row["action"], "replied")
+            self.assertEqual(row["reply_status"], "sent")
+            self.assertEqual(dbmod.get_setting(conn, "tg_pending_reply"), "")
+
+        # 2) 超时且回读确认没有发出 → 记失败 + 保留 pending，提示可放心重试
+        with temp_env() as (root, cfg, conn):
+            _pid, rid = self._seed(conn, "1")
+            seed_pending(conn, rid)
+            reply = tg_bot_mod._handle_callback_query(
+                conn, cfg, f"cfm:accept:{rid}", runner=timeout_runner, api_client=_EmptyApi(),
+            )
+            self.assertTrue(str(reply).startswith("❌"))
+            self.assertIn("TimeoutExpired", str(reply))
+            self.assertIn("已回读评论区确认还没发出", str(reply))
+            row = conn.execute("SELECT reply_status FROM comments WHERE id=?", (rid,)).fetchone()
+            self.assertEqual(row["reply_status"], "failed")
+            self.assertIn("CMTB-1", dbmod.get_setting(conn, "tg_pending_reply") or "")
+
+        # 3) 超时且回读接口也挂了 → 记失败但提醒先人工确认，别盲目重试
+        with temp_env() as (root, cfg, conn):
+            _pid, rid = self._seed(conn, "1")
+            seed_pending(conn, rid)
+            reply = tg_bot_mod._handle_callback_query(
+                conn, cfg, f"cfm:accept:{rid}", runner=timeout_runner, api_client=_BrokenApi(),
+            )
+            self.assertTrue(str(reply).startswith("❌"))
+            self.assertIn("回读核对失败", str(reply))
+            row = conn.execute("SELECT reply_status FROM comments WHERE id=?", (rid,)).fetchone()
+            self.assertEqual(row["reply_status"], "failed")
+
     def test_comments_command_has_buttons_and_menu_keyboard(self):
         with temp_env() as (root, cfg, conn):
             _p1, rid1 = self._seed(conn, "1")

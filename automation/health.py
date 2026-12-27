@@ -256,6 +256,13 @@ def check_login(
             "detail": f"已登录但被 OrbitGuard 门禁拦截：{reason}",
             "raw": raw,
         }
+    if re.search(r"ERR_TIMEOUT|网络连接超时|连接超时", output or "", re.I):
+        return {
+            "name": "orbit_login",
+            "status": "warn",
+            "detail": "已登录，但门禁接口读取超时（网络/代理较慢，属暂时性问题，稍后自动重试）",
+            "raw": raw,
+        }
     return {
         "name": "orbit_login",
         "status": "warn",

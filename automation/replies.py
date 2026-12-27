@@ -34,6 +34,8 @@ import time
 from datetime import datetime, timedelta
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
+from orbit import api as orbit_api
+
 from . import capture as capture_mod
 from . import db as dbmod
 from . import prompts_loader
@@ -624,8 +626,13 @@ def execute_due_replies(
     limit: int = 5,
     now: Any = None,
     timeout: float = DEFAULT_REPLY_TIMEOUT_SEC,
+    api_client: Any = None,
 ) -> Dict[str, Any]:
-    """发送到期的 pending_reply 评论回复；严格遵守开关与静默时段。"""
+    """发送到期的 pending_reply 评论回复；严格遵守开关与静默时段。
+
+    发送命令报错（超时/回执异常）时会回读评论区核对：若其实已发出，按成功入账，
+    避免下一次调度重发造成重复回复。
+    """
     started_iso = now_iso(getattr(config, "tz", None))
     start_mono = time.monotonic()
     now_dt = _now_dt(now, config)
@@ -733,6 +740,29 @@ def execute_due_replies(
             item["status"] = "sent"
         else:
             err = res.get("error") or _clip(res.get("output"), 300) or f"退出码 {res.get('returncode')}"
+            # 真实发送路径：先回读评论区核对是否其实已发出（超时可能只是没收到回执）
+            verified_id = None
+            if runner is None or api_client is not None:
+                client = api_client if api_client is not None else orbit_api
+                try:
+                    verified_id = find_existing_reply(client, content_id, comment_id, reply_text)
+                except Exception as e:  # noqa: BLE001
+                    logger.warning("自动回复失败后回读核对异常：%s", e)
+            if verified_id:
+                logger.warning(
+                    "自动回复命令报错但回读确认已发出 comment_id=%s reply_comment_id=%s：%s",
+                    comment_id, verified_id, err,
+                )
+                _update_comment(
+                    conn, row_id,
+                    action="replied", reply_status="sent", updated_at=now_s,
+                )
+                base["sent"] += 1
+                item["ok"] = True
+                item["status"] = "sent"
+                item["verified_after_error"] = True
+                base["items"].append(item)
+                continue
             _update_comment(
                 conn, row_id,
                 reply_status="failed", updated_at=now_s,
@@ -997,6 +1027,42 @@ def suggest_comment_reply(
     }
 
 
+def _norm_reply_text(value: Any) -> str:
+    """比对回复文本时忽略空白差异。"""
+    return re.sub(r"\s+", "", str(value or ""))
+
+
+def find_existing_reply(
+    api_client: Any,
+    content_id: Any,
+    comment_id: Any,
+    reply_text: Any,
+) -> Optional[str]:
+    """只读回读评论区：若目标评论下已有作者本人的同文回复，返回该回复 commentId，否则 None。
+
+    用于「发送命令报超时/回执异常」后确认回复是否其实已经发出，避免把已发出的回复
+    记成失败、用户再点一次确认造成重复回复。回读接口异常会向上抛出，由调用方兜底。
+    """
+    d = api_client.comments(content_id, size=50) or {}
+    target = _norm_reply_text(reply_text)
+    if not target:
+        return None
+    for c in d.get("commentList") or []:
+        if not isinstance(c, Mapping) or str(c.get("commentId")) != str(comment_id):
+            continue
+        reps = c.get("replies") or {}
+        if isinstance(reps, Mapping):
+            reps = reps.get("replyList") or []
+        for r in reps or []:
+            if not isinstance(r, Mapping):
+                continue
+            if str(r.get("isAuthorSelf") or "") != "1":
+                continue
+            if _norm_reply_text(r.get("comment") or r.get("content")) == target:
+                return str(r.get("commentId") or "") or "1"
+    return None
+
+
 def send_approved_reply(
     conn: sqlite3.Connection,
     config: Config,
@@ -1006,8 +1072,14 @@ def send_approved_reply(
     runner: Optional[Callable[..., Any]] = None,
     now: Any = None,
     timeout: float = DEFAULT_REPLY_TIMEOUT_SEC,
+    api_client: Any = None,
 ) -> Dict[str, Any]:
-    """发送用户已确认的评论回复（绕开自动回复开关；真实发送前确保 Agent Chrome 可用）。"""
+    """发送用户已确认的评论回复（绕开自动回复开关；真实发送前确保 Agent Chrome 可用）。
+
+    发送命令报错（超时 / 回执异常 / 非 0 退出）时，真实路径会回读评论区核对：
+    若作者本人的同文回复其实已经发出，则按成功入账（verified_after_error=True），
+    避免用户再点「确认发送」造成重复回复。
+    """
     if conn.row_factory is None:
         conn.row_factory = sqlite3.Row
     try:
@@ -1054,8 +1126,38 @@ def send_approved_reply(
             )
             return {"ok": True, "comment_id": comment_id, "author": author, "reply": text}
         err = res.get("error") or _clip(res.get("output"), 300) or f"退出码 {res.get('returncode')}"
+        logger.warning(
+            "评论回复发送失败 content_id=%s comment_id=%s：%s", content_id, comment_id, err
+        )
+        verified_absent = False
+        verify_note = ""
+        # 真实发布（runner=None）或显式注入 api_client：回读评论区核对是否其实已发出
+        if runner is None or api_client is not None:
+            client = api_client if api_client is not None else orbit_api
+            try:
+                existing_id = find_existing_reply(client, content_id, comment_id, text)
+            except Exception as e:  # noqa: BLE001
+                logger.warning("回复失败后回读核对异常：%s", e)
+                existing_id = None
+                verify_note = "；回读核对失败，无法确认是否已发出，重试前请先到帖子评论区看一眼"
+            if existing_id:
+                _update_comment(
+                    conn, row_id,
+                    action="replied", reply_text=text, reply_status="sent",
+                    planned_reply_at=None, updated_at=now_s,
+                )
+                return {
+                    "ok": True, "comment_id": comment_id, "author": author, "reply": text,
+                    "verified_after_error": True, "reply_comment_id": existing_id,
+                    "note": (
+                        f"发送命令报错（{_clip(err, 120)}），但回读确认回复已经发出"
+                        f"（commentId={existing_id}），未重复发送"
+                    ),
+                }
+            if not verify_note:
+                verified_absent = True
         _update_comment(conn, row_id, reply_text=text, reply_status="failed", updated_at=now_s)
-        return {"ok": False, "error": str(err)}
+        return {"ok": False, "error": str(err) + verify_note, "verified_absent": verified_absent}
     finally:
         if chrome_used:
             try:

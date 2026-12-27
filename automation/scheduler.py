@@ -549,6 +549,7 @@ def default_replies_step(conn: sqlite3.Connection, config: Config, **ctx: Any) -
         runner=ctx.get("runner"),
         limit=5,
         now=ctx.get("now"),
+        api_client=ctx.get("api_client"),
     )
     statuses = [classify_res.get("status"), execute_res.get("status")]
     if "error" in statuses:

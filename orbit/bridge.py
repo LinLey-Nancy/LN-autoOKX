@@ -26,6 +26,7 @@ import json
 import os
 import shutil
 import subprocess
+import time
 from typing import Any, Optional
 
 ORBIT_URL = "https://www.okx.com/zh-hans/orbit"
@@ -104,10 +105,34 @@ def _run_harness(script: str, timeout: int = 180) -> str:
     return p.stdout
 
 
+# 星球页面是重图片的信息流：慢代理下几百张图会把到 www.okx.com 的连接占满，
+# 页面里的接口请求排队超过 OKX 前端 SDK 自带的 10 秒超时（ERR_TIMEOUT）。
+# 自动化只用页面里的 ont SDK 调接口，不需要图片/视频 → 用 CDP 拦截掉，页面秒开。
+_BLOCKED_RESOURCE_URLS = (
+    "*.jpg*", "*.jpeg*", "*.png*", "*.webp*", "*.gif*", "*.avif*", "*.mp4*",
+)
+
+
+def _blocked_urls_literal() -> str:
+    return repr(list(_BLOCKED_RESOURCE_URLS))
+
+
+def _block_resources_snippet(indent: str) -> str:
+    """生成在 browser-harness 脚本里应用「拦截图片/视频资源」的 Python 代码片段。"""
+    return (
+        f"{indent}try:\n"
+        f"{indent}    cdp('Network.enable')\n"
+        f"{indent}    cdp('Network.setBlockedURLs', urls={_blocked_urls_literal()})\n"
+        f"{indent}except Exception:\n"
+        f"{indent}    pass\n"
+    )
+
+
 def page_eval(js_expr: str, *, ensure_orbit_page: bool = True, timeout: int = 180) -> Any:
     """在 Agent Chrome 当前 tab 的页面上下文求值（支持 Promise），返回值按 JSON 解析。
 
     js_expr 里应 ``return JSON.stringify(...)``，以便结果能无损传回。
+    打开星球页前会先在标签上拦截图片/视频资源，避免慢代理下页面加载拖死接口请求。
     """
     b64 = base64.b64encode(js_expr.encode("utf-8")).decode("ascii")
     prelude = ""
@@ -115,9 +140,13 @@ def page_eval(js_expr: str, *, ensure_orbit_page: bool = True, timeout: int = 18
         prelude = (
             "info = page_info()\n"
             "if '/orbit' not in (info.get('url') or ''):\n"
-            f"    new_tab({ORBIT_URL!r})\n"
+            "    new_tab('about:blank')\n"
+            + _block_resources_snippet("    ")
+            + f"    goto_url({ORBIT_URL!r})\n"
             "    wait_for_load()\n"
             "    time.sleep(2.5)\n"
+            "else:\n"
+            + _block_resources_snippet("    ")
         )
     script = (
         "import time, json, base64\n"
@@ -270,16 +299,39 @@ def ont_call(
         .replace("__PAYLOAD__", json.dumps(payload if payload is not None else {}))
         .replace("__METHOD__", json.dumps(method))
     )
-    r = page_eval(js)
-    if not r.get("ok"):
-        err = r.get("error")
-        if isinstance(err, dict):
-            return {"ok": False, "code": str(err.get("code", "ERROR")), "msg": err.get("msg") or "", "data": err.get("data")}
-        return {"ok": False, "code": "ERROR", "msg": str(err), "data": None}
-
-    out = unwrap_ont_result(r.get("res"))
-    out["ok"] = out["code"] == "0"
+    # 只对幂等的 GET 做暂时性网络错误重试（ERR_TIMEOUT / 超时）：
+    # 写接口（POST/PUT/DELETE）超时时服务端可能已执行，盲目重试会重复发帖/重复评论。
+    attempts = 3 if method == "GET" else 1
+    out: dict = {"ok": False, "code": "ERROR", "msg": "", "data": None}
+    for attempt in range(attempts):
+        r = page_eval(js)
+        if not r.get("ok"):
+            err = r.get("error")
+            if isinstance(err, dict):
+                out = {"ok": False, "code": str(err.get("code", "ERROR")), "msg": err.get("msg") or "", "data": err.get("data")}
+            else:
+                out = {"ok": False, "code": "ERROR", "msg": str(err), "data": None}
+        else:
+            out = unwrap_ont_result(r.get("res"))
+            out["ok"] = out["code"] == "0"
+        if out.get("ok") or attempt >= attempts - 1:
+            break
+        if not is_transient_ont_error(out):
+            break
+        time.sleep(1.0 + attempt)  # 1s、2s 退避
     return out
+
+
+def is_transient_ont_error(result: Any) -> bool:
+    """判断一次 ont 接口调用失败是否属于暂时性网络问题（超时等，可重试）。"""
+    if not isinstance(result, dict):
+        return False
+    code = str(result.get("code") or "")
+    msg = str(result.get("msg") or result.get("error") or "")
+    if code.upper() == "ERR_TIMEOUT":
+        return True
+    low = msg.lower()
+    return "timeout" in low or "timed out" in low or "超时" in msg
 
 
 # --------------------------------------------------------------------------

@@ -373,6 +373,19 @@ def format_alert_message(alert: Mapping[str, Any]) -> str:
     return "\n".join(lines)
 
 
+def format_alert_payload(alert: Mapping[str, Any]) -> tuple:
+    """把 alerts 行转成待发送的 (文本, parse_mode)。
+
+    「每日流量」日报（dedupe_key=traffic_daily:*）的 body 本身已是 TG HTML 排版，
+    直接按 HTML 发送（不再套【告警】前缀和元信息尾注）；其余告警保持原纯文本格式。
+    """
+    key = str(alert.get("dedupe_key") or "")
+    body = str(alert.get("body") or "").strip()
+    if key.startswith("traffic_daily:") and body:
+        return body, "HTML"
+    return format_alert_message(alert), None
+
+
 def flush_alerts(
     conn: sqlite3.Connection,
     config: Config,
@@ -425,9 +438,12 @@ def flush_alerts(
         alert_id = int(alert["id"])
         ids.append(alert_id)
         processed += 1
-        message = format_alert_message(alert)
+        message, parse_mode = format_alert_payload(alert)
         try:
-            tg.send_message(message)
+            if parse_mode:
+                tg.send_message(message, parse_mode=parse_mode)
+            else:
+                tg.send_message(message)
         except Exception as e:  # noqa: BLE001
             failed += 1
             safe_err = mask_token(str(e), getattr(config, "tg_bot_token", ""))

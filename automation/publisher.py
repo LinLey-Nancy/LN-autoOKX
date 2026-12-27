@@ -53,6 +53,8 @@ DEFAULT_TIMEOUT_SEC = 600.0
 logger = logging.getLogger(__name__)
 # 发布成功后回读 content_detail 若遇到「52001 帖子发布中」等临时状态，按此间隔退避重试
 READBACK_RETRY_DELAYS: Tuple[float, ...] = (5.0, 15.0, 30.0)
+# 发布前校验/门禁接口暂时性超时（退出码 2，尚未提交）时的退避重试间隔
+TRANSIENT_RETRY_DELAYS: Tuple[float, ...] = (1.5, 3.0)
 READBACK_PUBLISHING_MARKERS: Tuple[str, ...] = ("52001", "帖子发布中")
 
 _ACTIVITY_KEY_RE = re.compile(r'"activityKey"\s*:\s*"([^"]*)"')
@@ -64,6 +66,15 @@ _LOGIN_INVALID_RE = re.compile(
     re.I,
 )
 _OK_FALSE_RE = re.compile(r'"ok"\s*:\s*false', re.I)
+# 暂时性网络/接口错误（代理节点变慢、接口超时等）——应重试而不是判死
+_TRANSIENT_NET_RE = re.compile(
+    r"ERR_TIMEOUT|网络连接超时|连接超时|请求超时|timed?\s*out|TimeoutExpired|browser-harness 超时",
+    re.I,
+)
+
+
+def _looks_transient_network(text: Any) -> bool:
+    return bool(_TRANSIENT_NET_RE.search(str(text or "")))
 
 
 # ---------------------------------------------------------------------------
@@ -1008,6 +1019,24 @@ def publish_post(
                     "failed", False, "login_invalid", [f"发布失败（登录失效，保留 ready）：{err_text}"],
                     publish_id=publish_id, post_status="ready",
                 )
+            # 暂时性网络/接口超时（如代理节点变慢导致门禁接口 10 秒超时）：
+            # orbit post 退出码 2 = 发布前校验/门禁/登录检查未通过，请求尚未提交；
+            # 不能把帖子判死为 failed，保留 ready 让下一个调度 tick 自动重试。
+            if pub_res.get("returncode") == 2 and _looks_transient_network(err_text):
+                conn.execute(
+                    "UPDATE posts SET status = 'ready', updated_at = ? WHERE id = ?",
+                    (now_s, pid),
+                )
+                conn.commit()
+                return _block(
+                    "transient_network",
+                    f"发布暂未成功（网络/接口超时，尚未提交，保留 ready 自动重试）：{err_text}",
+                    persist_error=True,
+                    alert_key=f"publish_transient:{pid}",
+                    alert_title=f"发帖暂时失败（网络超时，保持 ready 稍后自动重试）：post #{pid}",
+                    alert_level="warn",
+                    post_status="ready",
+                )
             alert_id = _alert(
                 conn, f"publish_failed:{pid}", "error",
                 f"发布失败：post #{pid}",
@@ -1303,7 +1332,20 @@ def publish_long_article(
                     "error": f"dry-run 校验失败：{err}"}
 
         pub_cmd = build_article_command(title, md_path, publish_id=publish_id, dry_run=False)
-        res = run_orbit_command(runner, pub_cmd, config, timeout=timeout)
+        res: Dict[str, Any] = {}
+        for attempt in range(len(TRANSIENT_RETRY_DELAYS) + 1):
+            res = run_orbit_command(runner, pub_cmd, config, timeout=timeout)
+            if _result_ok(res):
+                break
+            err = _proc_error_text(res)
+            # 退出码 2 = 发布前校验/门禁/登录检查未通过（尚未提交），且是暂时性网络错误 → 退避重试
+            if (
+                res.get("returncode") != 2
+                or not _looks_transient_network(err)
+                or attempt >= len(TRANSIENT_RETRY_DELAYS)
+            ):
+                break
+            time.sleep(TRANSIENT_RETRY_DELAYS[attempt])
         output_text = str(res.get("output") or "")
         if not _result_ok(res):
             err = _proc_error_text(res)
@@ -1401,6 +1443,7 @@ __all__ = [
     "MIN_INTERVAL_FLOOR_MIN",
     "AUTO_PUBLISH_MODES",
     "READBACK_RETRY_DELAYS",
+    "TRANSIENT_RETRY_DELAYS",
     "is_quiet_hours",
     "extract_cash_tags",
     "extract_activity_keys",

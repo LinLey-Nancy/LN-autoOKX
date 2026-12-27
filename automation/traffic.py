@@ -3,6 +3,8 @@
 
 - 调度：`scheduler` 每天 22:30 后跑一次 `default_traffic_step`（`notify=True` 写入 alerts 的
   telegram 通道，由 tg 步骤 flush 到 TG）；
+- 版式：`text`/alerts.body 是 TG HTML 排版（标题 + 截至时间 + 合计 + 按阅读排序的单篇明细），
+  `notify_tg.flush_alerts` 识别 `traffic_daily:*` 告警后按 parse_mode=HTML 直接发送；
 - 数据：优先实时回采 `orbit.api.content_detail`（只读）；失败时回退到最近一条
   `post_metrics` 快照（并标注「最近快照」）；都没有则显示 —；
 - 只统计 `actual_at` 落在当天（配置时区）的已发布帖子（无 actual_at 时退回 created_at）。
@@ -10,6 +12,7 @@
 
 from __future__ import annotations
 
+import html
 import sqlite3
 import time
 from datetime import datetime
@@ -37,6 +40,68 @@ def _to_int(value: Any) -> int:
         return int(value or 0)
     except (TypeError, ValueError):
         return 0
+
+
+def _fmt_num(value: Any) -> str:
+    """数字加千分位（如 36,050），None/非法值显示 —。"""
+    if value is None:
+        return "—"
+    try:
+        return f"{int(value):,}"
+    except (TypeError, ValueError):
+        return str(value)
+
+
+def _render_report_html(
+    today: str,
+    run_hhmm: str,
+    items: List[Dict[str, Any]],
+    totals: Dict[str, Any],
+) -> str:
+    """生成 TG HTML 版流量日报（Telegram parse_mode=HTML）。
+
+    版式：标题行 → 截至时间 + 篇数 → 合计（加粗）→ 分隔线 → 单篇明细（按阅读降序，
+    每篇之间空一行）。所有动态文本（摘要等）都经 html.escape，避免标题里的 & < > 破坏解析。
+    """
+    esc = html.escape
+    lines: List[str] = [f"📊 <b>每日流量 · {esc(today)}</b>"]
+    if not items:
+        lines.append("今天还没有已发布帖子。")
+        return "\n".join(lines)
+    lines.append(f"截至 {esc(run_hhmm)} ｜ 今日已发 <b>{len(items)}</b> 篇")
+    lines.append(
+        f"<b>合计</b>：阅读 <b>{_fmt_num(totals['view_count'])}</b>"
+        f" ｜ 赞 {_fmt_num(totals['like_count'])}"
+        f" ｜ 评论 {_fmt_num(totals['comment_num'])}"
+        f" ｜ 转发 {_fmt_num(totals['quote_num'])}"
+    )
+    lines.append("────────────")
+    lines.append("<b>单篇明细（按阅读排序）</b>")
+    # 按阅读量降序；无数据的排最后；阅读相同保持发布先后顺序（sorted 稳定 + 原下标兜底）
+    ranked = sorted(
+        enumerate(items),
+        key=lambda pair: (
+            pair[1]["view_count"] is None,
+            -(pair[1]["view_count"] or 0),
+            pair[0],
+        ),
+    )
+    for rank, (_idx, it) in enumerate(ranked, start=1):
+        head = f"<b>{rank}.</b> #{it['post_id']} · {esc(it['time'])}"
+        if it["summary"]:
+            head += f" · {esc(it['summary'])}"
+        lines.append(head)
+        if it["source"] == "none":
+            lines.append("  阅读 — · 赞 — · 评论 — · 转发 —（暂无数据）")
+        else:
+            suffix = "（最近快照）" if it["source"] == "snapshot" else ""
+            lines.append(
+                f"  阅读 <b>{_fmt_num(it['view_count'])}</b> · 赞 {_fmt_num(it['like_count'])} · "
+                f"评论 {_fmt_num(it['comment_num'])} · 转发 {_fmt_num(it['quote_num'])}{suffix}"
+            )
+        if rank < len(ranked):
+            lines.append("")  # 每篇之间空一行，避免多篇挤在一起
+    return "\n".join(lines)
 
 
 def _post_local_date(row: Any, tz_name: Optional[str]) -> str:
@@ -158,29 +223,7 @@ def build_daily_traffic(
         "quote_num": sum(_to_int(it["quote_num"]) for it in items),
     }
 
-    lines: List[str] = []
-    if not items:
-        lines.append(f"今天（{today}）还没有已发布帖子。")
-    else:
-        lines.append(f"今日已发 {len(items)} 篇，实时流量（截至 {now_local.strftime('%H:%M')}）：")
-        for it in items:
-            head = f"#{it['post_id']} {it['time']}"
-            if it["summary"]:
-                head += f" {it['summary']}"
-            lines.append(head)
-            if it["source"] == "none":
-                lines.append("  阅读 — · 赞 — · 评论 — · 转发 —（暂无数据）")
-            else:
-                suffix = "（最近快照）" if it["source"] == "snapshot" else ""
-                lines.append(
-                    f"  阅读 {it['view_count']} · 赞 {it['like_count']} · "
-                    f"评论 {it['comment_num']} · 转发 {it['quote_num']}{suffix}"
-                )
-        lines.append(
-            f"合计：阅读 {totals['view_count']} · 赞 {totals['like_count']} · "
-            f"评论 {totals['comment_num']} · 转发 {totals['quote_num']}"
-        )
-    body = "\n".join(lines)
+    body = _render_report_html(today, now_local.strftime("%H:%M"), items, totals)
 
     alert_id = None
     if notify:

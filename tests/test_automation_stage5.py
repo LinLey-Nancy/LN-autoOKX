@@ -18,6 +18,7 @@ from automation import db as dbmod
 from automation import digest as digest_mod
 from automation import health as health_mod
 from automation import media as media_mod
+from automation import notify_tg as notify_tg_mod
 from automation import pipeline as pipeline_mod
 from automation import publisher as publisher_mod
 from automation import replies as replies_mod
@@ -730,6 +731,45 @@ class TestPublisher(unittest.TestCase):
             self.assertIn("profile_incomplete", res["error"])
             self.assertIsNone(health_mod.get_login_wait(conn))
 
+    def test_publish_long_article_retries_transient_gate_timeout(self):
+        # 门禁接口暂时性超时（退出码 2，尚未提交）→ 自动退避重试；第三次成功
+        calls = []
+
+        def flaky_runner(cmd, cwd=None, env=None, timeout=None):
+            calls.append(list(cmd))
+            if "--dry-run" in cmd:
+                return SimpleNamespace(returncode=0, stdout="(dry-run：未发送)\n", stderr="")
+            yes_count = len([c for c in calls if "--yes" in c])
+            if yes_count < 3:
+                return SimpleNamespace(
+                    returncode=2,
+                    stdout=(
+                        "读取发帖门禁失败（orbit_account_state not ok）："
+                        "code=ERR_TIMEOUT msg=网络连接超时，等待时长已超过 10 秒\n"
+                    ),
+                    stderr="",
+                )
+            out = '== 响应 ==\n{"ok": true, "data": {"contentId": "999"}}\ncontentId=999\n'
+            return SimpleNamespace(returncode=0, stdout=out, stderr="")
+
+        with temp_env() as (root, cfg, conn):
+            pid = self._ready_post(
+                conn, post_kind="long", approval_status="pending",
+                final_text="长文正文" * 150, article_title="年末最后一周清单",
+            )
+            with patch.object(publisher_mod.time, "sleep") as m_sleep:
+                res = publisher_mod.publish_long_article(
+                    conn, cfg, pid, runner=flaky_runner, api_client=FakeApi(), now=NOW,
+                )
+            self.assertTrue(res["ok"])
+            self.assertEqual(res["content_id"], "999")
+            self.assertEqual(len([c for c in calls if "--yes" in c]), 3)
+            self.assertEqual(m_sleep.call_count, 2)
+            row = conn.execute("SELECT status, approval_status FROM posts WHERE id=?", (pid,)).fetchone()
+            self.assertEqual(row["status"], "published")
+            self.assertEqual(row["approval_status"], "approved")
+            self.assertIsNone(health_mod.get_login_wait(conn))
+
     def test_gate_topic_dead(self):
         with temp_env() as (root, cfg, conn):
             self._auto_settings(conn)
@@ -943,6 +983,47 @@ class TestPublisher(unittest.TestCase):
             runner_ok = FakeRunner()
             res2 = publisher_mod.publish_post(
                 conn, cfg, pid, runner=runner_ok, api_client=FakeApi(),
+                health_checker=good_health_checker, readback_delay_sec=0, now=NOW,
+            )
+            self.assertEqual(res2["status"], "published")
+            self.assertEqual(res2["publish_id"], row["publish_id"])
+
+    def test_publish_transient_timeout_keeps_ready_for_auto_retry(self):
+        # 门禁接口暂时性超时（ERR_TIMEOUT，退出码 2 = 尚未提交）：保留 ready 让下个 tick 重试，不判死
+        with temp_env() as (root, cfg, conn):
+            self._auto_settings(conn)
+            pid = self._ready_post(conn)
+            runner = FakeRunner(
+                publish_rc=2,
+                publish_output=(
+                    "读取发帖门禁失败（orbit_account_state not ok）："
+                    "code=ERR_TIMEOUT msg=网络连接超时，等待时长已超过 10 秒\n"
+                ),
+            )
+            res = publisher_mod.publish_post(
+                conn, cfg, pid, runner=runner, api_client=FakeApi(),
+                health_checker=good_health_checker, readback_delay_sec=0, now=NOW,
+            )
+            self.assertEqual(res["status"], "blocked")
+            self.assertEqual(res["reason"], "transient_network")
+            self.assertEqual(res["post_status"], "ready")
+            row = conn.execute("SELECT status, last_error, publish_id FROM posts WHERE id=?", (pid,)).fetchone()
+            self.assertEqual(row["status"], "ready")
+            self.assertIn("ERR_TIMEOUT", row["last_error"])
+            self.assertIsNotNone(row["publish_id"])
+            alerts = conn.execute("SELECT dedupe_key, level FROM alerts").fetchall()
+            self.assertEqual(len(alerts), 1)
+            self.assertIn("publish_transient", alerts[0]["dedupe_key"])
+            self.assertEqual(alerts[0]["level"], "warn")
+            # 不该写“发布失败”的 error 告警
+            self.assertEqual(
+                conn.execute("SELECT COUNT(*) FROM alerts WHERE dedupe_key LIKE 'publish_failed:%'").fetchone()[0],
+                0,
+            )
+
+            # 下一 tick 网络恢复：同一 publish_id 直接发成功
+            res2 = publisher_mod.publish_post(
+                conn, cfg, pid, runner=FakeRunner(), api_client=FakeApi(),
                 health_checker=good_health_checker, readback_delay_sec=0, now=NOW,
             )
             self.assertEqual(res2["status"], "published")
@@ -1189,6 +1270,38 @@ class TestReplies(unittest.TestCase):
             self.assertEqual(len(alerts), 1)
             self.assertEqual(alerts[0]["level"], "error")
             self.assertIn("c_fail", alerts[0]["dedupe_key"])
+
+    def test_execute_due_replies_failure_reads_back_posted_reply(self):
+        # 发送命令报错（超时）但其实已发出：回读评论区确认后按成功入账，下个 tick 不会重发
+        class PostedApi:
+            def comments(self, content_id, size=20, cursor=None):
+                return {"commentList": [{"commentId": "c_posted", "replies": {"replyList": [
+                    {"commentId": "R-9", "isAuthorSelf": "1", "comment": "先看支撑。"},
+                ]}}]}
+
+        with temp_env() as (root, cfg, conn):
+            self._post(conn)
+            dbmod.set_setting(conn, "paused", "0")
+            dbmod.set_setting(conn, "auto_reply_enabled", "1")
+            dbmod.set_setting(conn, "publish_mode", "auto")
+            dbmod.set_setting(conn, "quiet_start", "00:00")
+            dbmod.set_setting(conn, "quiet_end", "07:30")
+            row_id = insert_comment(
+                conn, "c_posted", "正常评论", classification="normal", action="pending_reply",
+                reply_text="先看支撑。", planned_reply_at="2026-12-25T09:50:00+08:00", reply_status="queued",
+            )
+            runner = FakeRunner(comment_rc=1, comment_output="TimeoutExpired: timed out after 120 seconds")
+            res = replies_mod.execute_due_replies(
+                conn, cfg, runner=runner, api_client=PostedApi(), now=NOW,
+            )
+            self.assertEqual(res["sent"], 1)
+            self.assertEqual(res["failed"], 0)
+            self.assertEqual(res["status"], "ok")
+            self.assertEqual(res["alerts_created"], 0)
+            row = conn.execute("SELECT * FROM comments WHERE id=?", (row_id,)).fetchone()
+            self.assertEqual(row["action"], "replied")
+            self.assertEqual(row["reply_status"], "sent")
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM alerts").fetchone()[0], 0)
 
     def test_correction_and_risk_without_llm_fallback_rules(self):
         with temp_env() as (root, cfg, conn):
@@ -2129,9 +2242,13 @@ class TestDailyTraffic(unittest.TestCase):
             self.assertEqual(it["like_count"], 5)
             self.assertEqual(it["comment_num"], 2)
             self.assertEqual(it["quote_num"], 1)
-            self.assertIn(f"#{pid} 14:41", res["text"])
-            self.assertIn("阅读 100", res["text"])
-            self.assertIn("合计：阅读 100 · 赞 5 · 评论 2 · 转发 1", res["text"])
+            # HTML 排版：标题行 + 截至时间 + 合计（加粗）+ 单篇明细
+            self.assertIn("每日流量 · 2026-12-26", res["text"])
+            self.assertIn("截至 22:31 ｜ 今日已发 <b>1</b> 篇", res["text"])
+            self.assertIn("<b>合计</b>：阅读 <b>100</b> ｜ 赞 5 ｜ 评论 2 ｜ 转发 1", res["text"])
+            self.assertIn(f"<b>1.</b> #{pid} · 14:41 · 周末 BTC/ETH 关键位速评", res["text"])
+            self.assertIn("阅读 <b>100</b> · 赞 5 · 评论 2 · 转发 1", res["text"])
+            self.assertNotIn("【告警】", res["text"])
             alert = conn.execute(
                 "SELECT * FROM alerts WHERE dedupe_key=?", ("traffic_daily:2026-12-26",)
             ).fetchone()
@@ -2174,6 +2291,73 @@ class TestDailyTraffic(unittest.TestCase):
             )
             self.assertEqual(res_empty["items"], [])
             self.assertIn("还没有已发布帖子", res_empty["text"])
+
+    def test_daily_traffic_html_sorted_by_views_and_escaped(self):
+        class RankApi:
+            def content_detail(self, cid):
+                views = {"C-LOW": 50, "C-HIGH": 1200}[cid]
+                return {
+                    "viewCount": views, "likeCount": 0, "commentNum": 0, "quoteCount": 0,
+                    "contentList": [{"contentId": cid}],
+                }
+
+        with temp_env() as (root, cfg, conn):
+            p_low = insert_post(
+                conn, post_date="2026-12-26", status="published", content_id="C-LOW",
+                actual_at="2026-12-26T10:00:00+08:00", summary="早发的小流量",
+            )
+            p_high = insert_post(
+                conn, post_date="2026-12-26", status="published", content_id="C-HIGH",
+                actual_at="2026-12-26T12:00:00+08:00", summary="A&B <高流量> 复盘",
+            )
+            res = traffic_mod.build_daily_traffic(
+                conn, cfg, now="2026-12-26T22:31:00+08:00", api_client=RankApi(),
+            )
+            text = res["text"]
+            # 按阅读量降序：高流量排第 1
+            self.assertLess(text.index(f"#{p_high}"), text.index(f"#{p_low}"))
+            self.assertIn(f"<b>1.</b> #{p_high}", text)
+            self.assertIn(f"<b>2.</b> #{p_low}", text)
+            self.assertIn("阅读 <b>1,200</b>", text)
+            # 每篇之间空一行
+            self.assertIn("\n\n<b>2.</b>", text)
+            # 摘要里的 & < > 转义，避免 HTML 解析失败
+            self.assertIn("A&amp;B &lt;高流量&gt; 复盘", text)
+
+    def test_flush_alerts_sends_traffic_html_and_other_alerts_plain(self):
+        class FakeTg:
+            def __init__(self):
+                self.sent = []
+
+            def is_configured(self):
+                return True
+
+            def send_message(self, text, chat_id=None, **kwargs):
+                self.sent.append({"text": text, "kwargs": kwargs})
+                return {"message_id": len(self.sent)}
+
+        with temp_env() as (root, cfg, conn):
+            insert_post(
+                conn, post_date="2026-12-26", status="published", content_id="C-HTML",
+                actual_at="2026-12-26T14:41:50+08:00", summary="周末复盘",
+            )
+            traffic_mod.build_daily_traffic(
+                conn, cfg, now="2026-12-26T22:31:00+08:00", api_client=FakeApi(), notify=True,
+            )
+            dbmod.enqueue_alert(
+                conn, "other:1", level="warn", title="普通告警", body="详情",
+                channel="telegram", cooldown_sec=0,
+            )
+            fake = FakeTg()
+            res = notify_tg_mod.flush_alerts(conn, cfg, max_batch=5, client=fake)
+            self.assertEqual(res["sent"], 2)
+            traffic_msg = [m for m in fake.sent if "每日流量" in m["text"]][0]
+            self.assertEqual(traffic_msg["kwargs"].get("parse_mode"), "HTML")
+            self.assertNotIn("【告警】", traffic_msg["text"])
+            self.assertIn("<b>合计</b>", traffic_msg["text"])
+            other_msg = [m for m in fake.sent if "普通告警" in m["text"]][0]
+            self.assertIsNone(other_msg["kwargs"].get("parse_mode"))
+            self.assertTrue(other_msg["text"].startswith("【告警】"))
 
 
 if __name__ == "__main__":
